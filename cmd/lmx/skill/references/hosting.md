@@ -245,6 +245,13 @@ If emx is still hashing a big model, publish waits up to `--wait-hashing`
 change per minute: wait a minute after publishing before the next change
 (activating it, for example).
 
+Publish also declares which request parameters each running model supports
+(tools, JSON output, logprobs, reasoning, sampling options), found by asking the
+model a few small questions; the table's `PARAMS` column counts them. Renters'
+pool requests that require parameters only go to hosts that declared them.
+Override with `--params <model>=<names|all|none>`; a stopped model keeps its
+earlier declaration.
+
 ## 9. Activate the listing and start hosting
 
 Set the listing to **ACTIVE** on its edit page (a rental host key cannot

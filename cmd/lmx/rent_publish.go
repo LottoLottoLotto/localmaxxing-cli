@@ -27,6 +27,9 @@ type rentPublishedModel struct {
 	ContextLength               *int             `json:"contextLength"`
 	Weights                     json.RawMessage  `json:"weights"`
 	Source                      *rentModelSource `json:"source,omitempty"`
+	// SupportedParameters: the request parameters the model supports (rent_params.go); nil leaves the
+	// listing's earlier declaration as it is.
+	SupportedParameters *[]string `json:"supportedParameters,omitempty"`
 }
 
 // rentModelSource is the Hugging Face repo (and commit) a model's weights claim to come from.
@@ -155,6 +158,15 @@ func handleRentPublish(args cliArgs) error {
 			return cliError{"invalid_option", "--source names " + model + ", which this listing would not offer.", []string{"Publishing: " + strings.Join(models, ", ") + "."}, nil}
 		}
 	}
+	params, err := rentParseParams(args)
+	if err != nil {
+		return err
+	}
+	for model := range params {
+		if model != "*" && !sliceContainsString(models, model) {
+			return cliError{"invalid_option", "--params names " + model + ", which this listing would not offer.", []string{"Publishing: " + strings.Join(models, ", ") + "."}, nil}
+		}
+	}
 	wait := 120 * time.Second
 	if value := opt(args, "wait-hashing"); value == "0" {
 		wait = 0
@@ -219,6 +231,25 @@ func handleRentPublish(args cliArgs) error {
 		return cliError{"model_unpriced", "No emx price for " + strings.Join(unpriced, ", ") + ": a listing never offers a model at a price nobody set.", append(hints, "Or leave it out: --model <the others>."), nil}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	// Supported parameters: --params, else probed on the running models (--no-detect-params skips probing).
+	running := map[string]bool{}
+	if names, isEMX, _, err := rentEMXRunningModels(cfg); isEMX && err == nil {
+		for _, name := range names {
+			running[name] = true
+		}
+	} else if !isEMX {
+		for _, name := range models {
+			running[name] = true
+		}
+	}
+	declared := rentResolveParams(models, params, !hasFlag(args, "no-detect-params"), func(m string) bool { return running[m] },
+		func(m string) rentParamProbe { return rentTargetProbe(cfg, m) }, func(event string, fields map[string]any) { printStatus(args, event, fields) })
+	for i := range out {
+		if list, ok := declared[out[i].Model]; ok {
+			list := list
+			out[i].SupportedParameters = &list
+		}
+	}
 
 	result := map[string]any{"listing": listing, "models": out, "weightsStatus": weightsStatus, "applied": false}
 	scheduled := map[string]*rentScheduledPrice{}
@@ -246,7 +277,7 @@ func handleRentPublish(args cliArgs) error {
 		verb = "Would set listing " + listing + " to offer"
 	}
 	fmt.Printf("%s (US dollars per 1M tokens):\n", verb)
-	fmt.Printf("  %-32s %10s %10s %10s %9s  %-8s %s\n", "MODEL", "INPUT", "CACHED", "OUTPUT", "CONTEXT", "WEIGHTS", "SOURCE")
+	fmt.Printf("  %-32s %10s %10s %10s %9s  %-8s %-7s %s\n", "MODEL", "INPUT", "CACHED", "OUTPUT", "CONTEXT", "WEIGHTS", "PARAMS", "SOURCE")
 	for _, m := range out {
 		// The table shows the prices in force: an increase waits for notice (listed below).
 		price := rentListingPrices{PricePer1MInputTokens: m.PricePer1MInputTokens, PricePer1MCachedInputTokens: m.PricePer1MCachedInputTokens, PricePer1MOutputTokens: m.PricePer1MOutputTokens}
@@ -266,7 +297,16 @@ func handleRentPublish(args cliArgs) error {
 				source += "@" + m.Source.Revision[:min(12, len(m.Source.Revision))]
 			}
 		}
-		fmt.Printf("  %-32s %10s %10s %10s %9s  %-8s %s\n", m.Model, usdPrice(price.PricePer1MInputTokens), cached, usdPrice(price.PricePer1MOutputTokens), ctx, weightsStatus[m.Model], source)
+		params := "kept"
+		if m.SupportedParameters != nil {
+			params = fmt.Sprint(len(*m.SupportedParameters))
+		}
+		fmt.Printf("  %-32s %10s %10s %10s %9s  %-8s %-7s %s\n", m.Model, usdPrice(price.PricePer1MInputTokens), cached, usdPrice(price.PricePer1MOutputTokens), ctx, weightsStatus[m.Model], params, source)
+	}
+	for _, m := range out {
+		if m.SupportedParameters != nil && len(*m.SupportedParameters) > 0 {
+			fmt.Printf("  %s supports: %s\n", m.Model, strings.Join(*m.SupportedParameters, ", "))
+		}
 	}
 	if len(scheduled) > 0 {
 		names := make([]string, 0, len(scheduled))

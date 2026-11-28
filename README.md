@@ -464,6 +464,20 @@ changed (another quant, a re-download, still hashing), renters asking for it
 are refused and the host prints `rent_host_weights_changed`; run
 `lmx rent publish <listingId>` again to list the weights served now.
 
+**Supported parameters.** `lmx rent publish` also declares the request
+parameters each model supports, in OpenRouter's names (tools, tool_choice,
+parallel_tool_calls, response_format, structured_outputs, logprobs,
+top_logprobs, reasoning, seed, stop, temperature, top_p, top_k, min_p,
+presence/frequency/repetition penalties, max_tokens). It finds them by asking
+each running model a few small questions: a feature counts only when the answer
+shows it (a tool call, valid JSON, logprobs, reasoning), and sampling options
+when the server accepts them (vLLM with speculative decoding refuses `min_p`,
+for example). The site lists them as `supported_parameters` in `/v1/models`,
+and pool requests with `provider.require_parameters` go only to hosts that
+declared every parameter they use. `--params <model>=<names|all|none>` (`*` for
+every model) sets them by hand; a model that is not running, or with
+`--no-detect-params`, keeps the listing's earlier declaration.
+
 **Weights checks.** The site also checks that hosts serve the weights they
 report: it sends hidden requests, indistinguishable from renters', to every
 online host of the same verified weights and compares the answers. `lmx rent

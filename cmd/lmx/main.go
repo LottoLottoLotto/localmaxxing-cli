@@ -377,7 +377,7 @@ func isBooleanOption(key string) bool {
 		"detach", "detached-child", "follow", "execute", "allow-benchmark-training",
 		"sandbox-use-sudo", "sandbox-relaxed-security", "version", "all", "compact",
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
-		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht":
+		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params":
 		return true
 	default:
 		return false
@@ -12544,6 +12544,8 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --mine                   lmx rent list: list your own listings (all statuses; needs your API key)
   --source <model>=<owner>/<repo>[@<rev>] lmx rent publish: the Hugging Face repo (and commit) a model's weights come from (default: the origin emx found); the site checks the weights against it (repeatable)
   --wait-hashing <duration> lmx rent publish: wait this long for emx to finish hashing weight files (default 120s; 0: do not wait); models still hashing are listed as Custom
+  --params <model>=<names|all|none> lmx rent publish: the request parameters a model supports, in OpenRouter's names (tools, tool_choice, parallel_tool_calls, response_format, structured_outputs, logprobs, top_logprobs, reasoning, seed, stop, temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, max_tokens); "*=" for every model (repeatable). Default: probed on each running model with small requests
+  --no-detect-params       lmx rent publish: do not probe models for their parameters; models without --params keep the listing's earlier declaration
   --dir <dir>              Target skills directory for lmx skill install (default: .claude/skills)
   --hardware <path>        JSON hardware object required when submitting
   --quantization <label>   Quantization label (auto-detected from the endpoint for remote speed-test and eval-shard runs when omitted)
