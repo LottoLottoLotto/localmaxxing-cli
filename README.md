@@ -533,6 +533,14 @@ enforces locally:
   `lmx rent host` warns at start when the emx target does not isolate;
 - at most `--max-concurrency` (default 4) requests at a time; more get 429.
 
+Each streamed answer ends with one SSE comment, `: lmx-timing
+{"v":1,"ttft_ms":…,"alone":…}`: the time from sending the request to the
+inference server to its first output (content, reasoning or a tool call), and
+whether no other rental request was at the server meanwhile. LocalMaxxing
+reads it for the listing's prefill speed (which then leaves out the internet,
+the relay and waits for other requests) and removes it before the renter sees
+the stream.
+
 Target keys: renter requests carry `--target-key` / `LMX_RENT_TARGET_KEY` (if
 set) to the target. `EMX_API_KEY` (an admin key) is used only to discover
 the running models and is never sent with renter traffic. For a keyed emx
