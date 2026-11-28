@@ -913,6 +913,8 @@ type rentHost struct {
 	inFlight atomic.Int64
 	idle     chan struct{}
 	draining atomic.Bool
+	// timing measures each streamed answer's first output at the inference server (rent_timing.go).
+	timing rentTimingTracker
 }
 
 // serve handles one request stream: read the request, enforce the allowlist,
@@ -1011,6 +1013,8 @@ func (h *rentHost) handle(out io.Writer, reader *bufio.Reader, req *http.Request
 	if listing := req.Header.Get(relayproto.HeaderListing); sliceContainsString(h.cfg.SharedCache, listing) {
 		upstream.Header.Set("X-Emx-Cache-Group", "listing-"+listing)
 	}
+	timed := h.timing.begin()
+	defer timed.done()
 	res, err := h.cfg.Client.Do(upstream)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1025,6 +1029,11 @@ func (h *rentHost) handle(out io.Writer, reader *bufio.Reader, req *http.Request
 	}
 	if contentType := res.Header.Get("Content-Type"); contentType != "" {
 		response.Header.Set("Content-Type", contentType)
+	}
+	// A streamed answer gets the host-side timing appended (the site reads and removes it).
+	if res.StatusCode == http.StatusOK && strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+		response.Body = &rentTimingBody{body: res.Body, request: timed}
+		response.ContentLength = -1
 	}
 	if response.ContentLength < 0 {
 		response.TransferEncoding = []string{"chunked"}
