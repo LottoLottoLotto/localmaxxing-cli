@@ -55,8 +55,11 @@ Attach owned runs with comma-separated IDs:
 ```bash
 lmx report create ... \
   --benchmark-run-ids runA,runB \
-  --eval-run-ids evalA
+  --eval-run-ids evalA \
+  --eval-shard-run-ids shard1,shard2
 ```
+
+`--eval-shard-run-ids` takes the `run.id` values printed by `lmx eval shard --submit` (up to 100); the report shows one pooled card per dataset. `--eval-run-ids` is only for whole-suite eval runs.
 
 ## Read and edit
 

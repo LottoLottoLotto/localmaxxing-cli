@@ -191,6 +191,7 @@ func createModelReport(args cliArgs) error {
 		"title": title, "summary": summary, "content": content, "contentFormat": "gfm",
 		"benchmarkRunIds": commaSeparatedIDs(opt(args, "benchmark-run-ids")),
 		"evalRunIds":      commaSeparatedIDs(opt(args, "eval-run-ids")),
+		"evalShardRunIds": commaSeparatedIDs(opt(args, "eval-shard-run-ids")),
 		"published":       !hasFlag(args, "draft"),
 	}
 	optionalReportMetadata(args, body, false)
@@ -297,6 +298,9 @@ func editModelReport(target string, args cliArgs) error {
 	}
 	if _, provided := args.provided["eval-run-ids"]; provided {
 		body["evalRunIds"] = commaSeparatedIDs(opt(args, "eval-run-ids"))
+	}
+	if _, provided := args.provided["eval-shard-run-ids"]; provided {
+		body["evalShardRunIds"] = commaSeparatedIDs(opt(args, "eval-shard-run-ids"))
 	}
 	optionalReportMetadata(args, body, true)
 	if len(body) == 0 {

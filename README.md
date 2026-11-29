@@ -787,7 +787,7 @@ lmx speed-test runs delete runs/Qwen-Qwen3-8B/run.json --yes
 ```
 
 List every submission owned by the authenticated account, including pending and
-rejected runs, or patch a recent submission by its server run ID:
+rejected runs, or patch a submission by its server run ID:
 
 ```bash
 lmx speed-test submissions list --limit 20 --offset 0
@@ -806,10 +806,18 @@ lmx speed-test submissions edit <runId> \
 # Alternatively, use the nested engineFlags shape from a submission.
 lmx speed-test submissions edit <runId> --set-json \
   '{"engineFlags":{"tensorParallel":2,"prefixCaching":false,"commandSnippet":"vllm serve org/model --tensor-parallel-size 2"}}'
+
+# Move a run submitted with the wrong rig to the right hardware profile.
+lmx speed-test submissions edit <runId> --hardware hardware.json
 ```
 
-Remote edits use `PATCH /api/runs/{id}`. The API limits non-admin owners to the
-first 24 hours after submission and enforces a five-minute edit cooldown.
+Remote edits use `PATCH /api/runs/{id}`. Non-admin owners can change measured
+values (`ttftMs`, `tokSOut`, `tokSPrefill`, `tokSTotal`, `peakVramGb`,
+`gpuPowerWatts`) only in the first 24 hours after submission; every other field,
+including `prefillTokens`, notes, engine settings and hardware, stays editable.
+The API enforces a five-minute edit cooldown. An edit that changes hardware,
+engine, token counts or parallelism/speculative settings re-runs the server's
+plausibility check, which can mark the run `SUSPICIOUS`; edits never clear that flag.
 Choose one request form above; each successful edit is subject to that cooldown.
 Remote `--patch` and `--set-json` accept flat API fields or a nested `engineFlags`
 object, which the CLI flattens before sending. Supply the actual launch command

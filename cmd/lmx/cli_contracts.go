@@ -52,7 +52,7 @@ var extraOptionNames = map[string]bool{
 	"allocated-context": true, "read-context": true, "min-tok-s": true,
 	"decoding": true, "draft-tokens": true, "acceptance-percent": true,
 	"title": true, "summary": true, "content": true, "content-file": true,
-	"benchmark-run-ids": true, "eval-run-ids": true, "draft": true,
+	"benchmark-run-ids": true, "eval-run-ids": true, "eval-shard-run-ids": true, "draft": true,
 	"hardware-id": true, "tags": true,
 	"file": true, "caption": true, "sort-order": true,
 	"input-column": true, "gold-column": true, "choices-column": true,

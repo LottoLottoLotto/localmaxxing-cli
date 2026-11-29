@@ -69,7 +69,7 @@ func submissionEditField(field string) (known, engineField bool) {
 		"gpuPowerWatts", "hardwareCost", "promptTokens", "outputTokens",
 		"contextLength", "batchSize", "prefillTokens", "notes", "quantization",
 		"engineName", "engineVersion", "engineRepository", "engineBuild",
-		"engineCommit", "backend":
+		"engineCommit", "backend", "hardware":
 		return true, false
 	case "commandSnippet", "tensorParallel", "pipelineParallel", "gpuLayers",
 		"splitMode", "kvCacheDtype", "gpuMemUtil", "kvCacheSizeMb",

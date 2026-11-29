@@ -188,10 +188,11 @@ lmx speed-test submissions list --limit 20 --offset 0
 lmx speed-test submissions edit <runId> --set-json '{"prefillTokens":4096,"notes":"corrected"}'
 lmx speed-test submissions edit <runId> --set tensorParallel=2 --set gpuMemUtil=0.94 --set kvCacheDtype=bfloat16 --set prefixCaching=true
 lmx speed-test submissions edit <runId> --set-json '{"engineFlags":{"tensorParallel":2,"prefixCaching":false,"commandSnippet":"vllm serve org/model --tensor-parallel-size 2"}}'
+lmx speed-test submissions edit <runId> --hardware hardware.json
 ```
 
 The list includes pending, approved, and rejected runs owned by the API key.
-Remote edits are limited by the API's owner edit window and cooldown.
+Measured values (`ttftMs`, `tokSOut`, `tokSPrefill`, `tokSTotal`, `peakVramGb`, `gpuPowerWatts`) are editable only in the first 24 hours; everything else, including `prefillTokens` and hardware (`--hardware hardware.json` moves the run to that hardware profile), stays editable. Edits have a five-minute cooldown. Changing hardware, engine, token counts or parallelism/speculative flags re-runs the plausibility check and can mark the run `SUSPICIOUS`; edits never clear that flag.
 Choose one edit request; do not run every example against the same run in a row.
 Repeated `--set` applies every assignment; the last assignment to a field wins.
 Precedence is `--patch` < `--set-json` < ordered `--set`, independent of option

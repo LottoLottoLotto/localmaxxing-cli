@@ -197,6 +197,23 @@ func TestApplyNvidiaSMIHardwareParsesMultipleGPUs(t *testing.T) {
 	}
 }
 
+func TestApplyRocmSMIHardwareParsesCSVByHeader(t *testing.T) {
+	// rocm-smi --showproductname --showmeminfo vram --csv on ROCm 7.2 (issue #28):
+	// the product name is not the last column and VRAM is in bytes.
+	output := "device,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model,Card Vendor,Card SKU,Subsystem ID,Device Rev,Node ID,GUID,GFX Version\n" +
+		"card0,17095983104,1997418496,AMD Radeon RX 9070 XT,0x7550,Advanced Micro Devices Inc. [AMD/ATI],APM7199,0x2410,0xc0,1,1234,gfx1201\n" +
+		"card1,17095983104,0,AMD Radeon RX 9070 XT,0x7550,Advanced Micro Devices Inc. [AMD/ATI],APM7199,0x2410,0xc0,2,5678,gfx1201\n"
+	hardware := map[string]any{"hwClass": "CPU_ONLY"}
+	applyRocmSMIHardware(hardware, output)
+
+	if hardware["hwClass"] != "DISCRETE_GPU" || hardware["gpuName"] != "AMD Radeon RX 9070 XT" {
+		t.Fatalf("hardware = %#v", hardware)
+	}
+	if hardware["gpuCount"] != 2 || hardware["vramGb"] != 15.9 || hardware["totalVramGb"] != 31.8 {
+		t.Fatalf("gpuCount/vramGb/totalVramGb = %v/%v/%v", hardware["gpuCount"], hardware["vramGb"], hardware["totalVramGb"])
+	}
+}
+
 func TestApplyTenstorrentSMIHardwareParsesP150(t *testing.T) {
 	hardware := map[string]any{"hwClass": "CPU_ONLY"}
 	output := `{"device_info":[{"board_info":{"board_type":"p150a"}},{"board_info":{"board_type":"p150"}}]}`

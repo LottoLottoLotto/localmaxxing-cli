@@ -2036,18 +2036,12 @@ func applyNvidiaSMIHardware(base map[string]any, output string) {
 }
 
 func applyRocmSMIHardware(base map[string]any, output string) {
+	if applyRocmSMICSV(base, output) {
+		return
+	}
 	name := ""
 	if match := regexp.MustCompile(`(?i)Card series:\s*(.+)`).FindStringSubmatch(output); len(match) > 1 {
 		name = strings.TrimSpace(match[1])
-	}
-	if name == "" {
-		for _, line := range strings.Split(output, "\n") {
-			if strings.Contains(strings.ToLower(line), "card") && strings.Contains(line, ",") {
-				parts := strings.Split(line, ",")
-				name = strings.Trim(strings.TrimSpace(parts[len(parts)-1]), `"`)
-				break
-			}
-		}
 	}
 	vramGb := 0.0
 	for _, match := range regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*MB.*VRAM`).FindAllStringSubmatch(output, -1) {
@@ -2069,6 +2063,83 @@ func applyRocmSMIHardware(base map[string]any, output string) {
 		base["vramGb"] = round1(vramGb)
 	}
 	base["gpuCount"] = 1
+}
+
+// applyRocmSMICSV reads `rocm-smi --csv` output by column name: one row per
+// card, "Card Series" for the name and "VRAM Total Memory (B)" in bytes.
+// Column order and the set of columns vary across ROCm releases.
+func applyRocmSMICSV(base map[string]any, output string) bool {
+	lines := strings.Split(output, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "device,") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return false
+	}
+	reader := csv.NewReader(strings.NewReader(strings.Join(lines[start:], "\n")))
+	reader.FieldsPerRecord = -1
+	records, err := reader.ReadAll()
+	if err != nil || len(records) < 2 {
+		return false
+	}
+	nameColumn, vramColumn := -1, -1
+	for i, header := range records[0] {
+		switch strings.ToLower(strings.TrimSpace(header)) {
+		case "card series":
+			nameColumn = i
+		case "vram total memory (b)":
+			vramColumn = i
+		}
+	}
+	if nameColumn < 0 && vramColumn < 0 {
+		return false
+	}
+	gpus := []map[string]any{}
+	named := true
+	totalVramBytes := 0.0
+	for _, record := range records[1:] {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(record[0])), "card") {
+			continue
+		}
+		gpu := map[string]any{}
+		if nameColumn >= 0 && nameColumn < len(record) {
+			if name := strings.TrimSpace(record[nameColumn]); name != "" && !strings.EqualFold(name, "N/A") {
+				gpu["name"] = name
+			}
+		}
+		if _, ok := gpu["name"]; !ok {
+			named = false
+		}
+		if vramColumn >= 0 && vramColumn < len(record) {
+			if bytes, err := strconv.ParseFloat(strings.TrimSpace(record[vramColumn]), 64); err == nil && bytes > 0 {
+				gpu["vramGb"] = round1(bytes / (1 << 30))
+				totalVramBytes += bytes
+			}
+		}
+		gpus = append(gpus, gpu)
+	}
+	if len(gpus) == 0 {
+		return false
+	}
+	base["hwClass"] = "DISCRETE_GPU"
+	base["gpuCount"] = len(gpus)
+	if name, ok := gpus[0]["name"]; ok {
+		base["gpuName"] = name
+	}
+	if named {
+		base["gpus"] = gpus
+	}
+	if vramGb, ok := gpus[0]["vramGb"]; ok {
+		base["vramGb"] = vramGb
+	}
+	if totalVramBytes > 0 {
+		base["totalVramGb"] = round1(totalVramBytes / (1 << 30))
+	}
+	return true
 }
 
 func applyTenstorrentSMIHardware(base map[string]any, output string) bool {
@@ -2875,12 +2946,22 @@ func benchmarkSubmissionPatch(args cliArgs) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, ok := assignments["hardware"]; ok {
+		return nil, cliError{"invalid_patch", "Edit hardware with --hardware hardware.json.", []string{"lmx speed-test submissions edit <runId> --hardware hardware.json"}, nil}
+	}
 	if err := normalizeSubmissionEdit(assignments); err != nil {
 		return nil, err
 	}
 	mergeObject(patch, assignments)
+	if opt(args, "hardware") != "" {
+		loaded, _, err := benchmarkHardware("remote", args)
+		if err != nil {
+			return nil, err
+		}
+		patch["hardware"] = normalizeHardwareForSubmit(asObject(loaded))
+	}
 	if len(patch) == 0 {
-		return nil, cliError{"missing_edit", "No remote edit was provided.", []string{"Use --set field=value, --set-json '{...}', or --patch patch.json."}, nil}
+		return nil, cliError{"missing_edit", "No remote edit was provided.", []string{"Use --set field=value, --set-json '{...}', --patch patch.json, or --hardware hardware.json."}, nil}
 	}
 	return patch, nil
 }
@@ -12194,6 +12275,7 @@ var usageExamples = []string{
 	`lmx speed-test runs list`,
 	`lmx speed-test submissions list --api-key bhk_...`,
 	`lmx speed-test submissions edit <runId> --set-json '{"prefillTokens":4096,"notes":"corrected"}'`,
+	`lmx speed-test submissions edit <runId> --hardware hardware.json`,
 	`lmx speed-test runs show runs/Qwen-Qwen3-8B/run.json --format table`,
 	`lmx speed-test runs edit runs/Qwen-Qwen3-8B/run.json --set-json '{"tokSOut":120}'`,
 	`lmx speed-test runs rerun runs/Qwen-Qwen3-8B/run.json --dry-run`,
@@ -12576,6 +12658,7 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --content-file <path>    Read GFM report content from a file; use - for stdin
   --benchmark-run-ids <ids> Comma-separated benchmark run IDs to attach
   --eval-run-ids <ids>     Comma-separated evaluation run IDs to attach
+  --eval-shard-run-ids <ids> Comma-separated eval shard run IDs (run.id from eval shard --submit) to attach
   --engine <name>          Report inference engine metadata
   --quantization <format>  Report model quantization metadata
   --hardware-id <id>       Owned hardware profile associated with this model
