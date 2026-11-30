@@ -158,6 +158,12 @@ type Server struct {
 	revokedKeys   map[string]time.Time
 	revokedOwners map[string]time.Time
 
+	// The site's sessions with a request being forwarded, by listing and session id, and those whose last
+	// request ended within sessionEndedRetention: /internal/agents reports them so the site can tell its
+	// live sessions from orphans (a site process that crashed mid-request never settles its session).
+	sessionsMu sync.Mutex
+	sessions   map[string]map[string]*forwardedSession
+
 	// Admission: handshakes in progress (total and per address),
 	// connections per address and the per-address attempt buckets (least
 	// recently used first).
@@ -253,7 +259,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.SiteURL = strings.TrimRight(cfg.SiteURL, "/")
 	return &Server{
-		cfg: cfg, log: cfg.Logger, agents: map[*agent]struct{}{},
+		cfg: cfg, log: cfg.Logger, agents: map[*agent]struct{}{}, sessions: map[string]map[string]*forwardedSession{},
 		revokedKeys: map[string]time.Time{}, revokedOwners: map[string]time.Time{},
 		handshakesByIP: map[string]int{}, connsByIP: map[string]int{},
 		buckets: map[string]*list.Element{}, bucketLRU: list.New(), maxBuckets: maxTrackedAddresses,
@@ -992,6 +998,10 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ag.inFlight.Add(-1)
+	if listingIDPattern.MatchString(sessionID) {
+		s.sessionStarted(listing, sessionID)
+		defer s.sessionEnded(listing, sessionID)
+	}
 	status, bytesOut, outcome, abort := s.forward(w, r, ag, method, path, listing, sessionID, body)
 	s.log.Info("forward", "listing", listing, "session", sessionID, "agent", ag.id, "path", path,
 		"status", status, "outcome", outcome, "bytesOut", bytesOut, "durationMs", time.Since(started).Milliseconds())
@@ -1206,7 +1216,70 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			agents++
 		}
 	}
-	writeJSON(w, map[string]any{"listing": listing, "agents": agents, "inFlight": inFlight})
+	writeJSON(w, map[string]any{"listing": listing, "agents": agents, "inFlight": inFlight, "sessions": s.listingSessions(listing)})
+}
+
+// sessionEndedRetention is how long a forwarded session stays reported after its request ended: the site
+// settles it right after, and must not mistake it for an orphan meanwhile.
+const sessionEndedRetention = 30 * time.Second
+
+// forwardedSession is one site session in Server.sessions: requests forwarded under it now, and when the
+// last one ended.
+type forwardedSession struct {
+	active int
+	ended  time.Time
+}
+
+func (s *Server) sessionStarted(listing, sessionID string) {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	s.pruneSessionsLocked()
+	if s.sessions[listing] == nil {
+		s.sessions[listing] = map[string]*forwardedSession{}
+	}
+	session := s.sessions[listing][sessionID]
+	if session == nil {
+		session = &forwardedSession{}
+		s.sessions[listing][sessionID] = session
+	}
+	session.active++
+}
+
+func (s *Server) sessionEnded(listing, sessionID string) {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if session := s.sessions[listing][sessionID]; session != nil {
+		session.active--
+		session.ended = time.Now()
+	}
+}
+
+// pruneSessionsLocked drops sessions that ended more than sessionEndedRetention ago, so the table holds
+// only requests in flight and those of the last moments. Called with sessionsMu held.
+func (s *Server) pruneSessionsLocked() {
+	for listing, byID := range s.sessions {
+		for id, session := range byID {
+			if session.active == 0 && time.Since(session.ended) > sessionEndedRetention {
+				delete(byID, id)
+			}
+		}
+		if len(byID) == 0 {
+			delete(s.sessions, listing)
+		}
+	}
+}
+
+// listingSessions returns the sessions of a listing being forwarded or ended within
+// sessionEndedRetention (never nil: an empty list means none).
+func (s *Server) listingSessions(listing string) []string {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	s.pruneSessionsLocked()
+	ids := []string{}
+	for id := range s.sessions[listing] {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // handleRevoke disconnects every agent of an owner (plan downgrade) or of

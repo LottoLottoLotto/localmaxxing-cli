@@ -887,6 +887,76 @@ func TestPickHonorsMaxConcurrency(t *testing.T) {
 	}
 }
 
+// The site tells its live sessions from orphans (a crashed site process never settles them) by the sessions
+// /internal/agents reports: those being forwarded, and for a while those just ended (still being settled).
+func TestAgentsReportsForwardedSessions(t *testing.T) {
+	e := newTestEnv(t, nil)
+	release := make(chan struct{})
+	serve := func(req *http.Request, conn net.Conn) {
+		if req.URL.Path == "/v1/chat/completions" {
+			<-release
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}
+	if _, err := e.connect(testKey, "", serve); err != nil {
+		t.Fatal(err)
+	}
+	sessions := func() []string {
+		t.Helper()
+		res := e.internalRequest(http.MethodGet, "/internal/agents?listing="+testListing, "", nil)
+		defer res.Body.Close()
+		var body struct{ Sessions []string }
+		if err := json.NewDecoder(res.Body).Decode(&body); err != nil || body.Sessions == nil {
+			t.Fatalf("agents response without sessions (%v)", err)
+		}
+		return body.Sessions
+	}
+	if got := sessions(); len(got) != 0 {
+		t.Fatalf("sessions before any request = %v", got)
+	}
+	ended := make(chan struct{})
+	go func() {
+		res := e.forward(http.MethodPost, "/v1/chat/completions")
+		res.Body.Close()
+		close(ended)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for e.srv.snapshot()[0].inFlight.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("request never reached the agent")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sessions(); len(got) != 1 || got[0] != "sess_1" {
+		t.Fatalf("sessions during the request = %v, want [sess_1]", got)
+	}
+	close(release)
+	<-ended
+	// The renter has the body; the handler records the end just after.
+	active := func() int {
+		e.srv.sessionsMu.Lock()
+		defer e.srv.sessionsMu.Unlock()
+		return e.srv.sessions[testListing]["sess_1"].active
+	}
+	for deadline := time.Now().Add(5 * time.Second); active() != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("request end never recorded")
+		}
+	}
+	if got := sessions(); len(got) != 1 {
+		t.Fatalf("sessions right after the request = %v, want it kept while the site settles it", got)
+	}
+	e.srv.sessionsMu.Lock()
+	e.srv.sessions[testListing]["sess_1"].ended = time.Now().Add(-sessionEndedRetention - time.Second)
+	e.srv.sessionsMu.Unlock()
+	if got := sessions(); len(got) != 0 {
+		t.Fatalf("sessions after the retention = %v, want none", got)
+	}
+	if len(e.srv.sessions) != 0 {
+		t.Fatalf("session table not pruned: %v", e.srv.sessions)
+	}
+}
+
 func TestAgentFailureMidBodyAbortsResponse(t *testing.T) {
 	e := newTestEnv(t, nil)
 	_, err := e.connect(testKey, "", func(req *http.Request, conn net.Conn) {

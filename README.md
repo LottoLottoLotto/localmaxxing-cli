@@ -1241,7 +1241,11 @@ response is disconnected, and a closed request stream is freed after 5
 seconds even if the agent never closes its side. Keys and accounts revoked
 through `/internal/agents/revoke` are remembered for 10 minutes, so an agent
 whose authorization was already in flight is refused (`revoked`) instead of
-registering.
+registering. `/internal/agents?listing=` answers `agents`, `inFlight` and
+`sessions`: the site session ids (`X-Lmx-Session`) the relay is forwarding a
+request for, plus those whose request ended within the last 30 seconds. The
+site closes OPEN sessions older than a minute that are missing there: a site
+process that crashed mid-request left them behind, holding listing capacity.
 
 | Variable | Meaning |
 | --- | --- |
