@@ -68,17 +68,43 @@ func TestBuildInferenceMatrixEnvelopeKeepsCellsAndDropsBulk(t *testing.T) {
 	}
 }
 
-func TestBuildInferenceMatrixEnvelopeRejectsProxyAndMissingFields(t *testing.T) {
+func TestBuildInferenceMatrixEnvelopeNamesUnidentifiedEngine(t *testing.T) {
+	// The bench reports any other OpenAI-compatible server as openai_proxy: the upload must name the engine.
 	_, err := buildInferenceMatrixEnvelope(matrixTestInput("openai_proxy"))
-	if cliErr, ok := err.(cliError); !ok || cliErr.Code != "unsupported_matrix_engine" {
-		t.Fatalf("openai_proxy must be rejected, got %v", err)
+	if cliErr, ok := err.(cliError); !ok || cliErr.Code != "matrix_engine_name_required" {
+		t.Fatalf("openai_proxy without --engine-name must be rejected, got %v", err)
 	}
+	input := matrixTestInput("openai_proxy")
+	input.EngineName = "custom"
+	envelope, err := buildInferenceMatrixEnvelope(input)
+	if err != nil || envelope["engineName"] != "custom" {
+		t.Fatalf("named openai_proxy report: engineName %v, err %v", envelope["engineName"], err)
+	}
+	if got := inferenceMatrixSummary(envelope)["engine"]; got != "custom" {
+		t.Fatalf("summary engine = %v, want the named engine", got)
+	}
+	// An engine the bench identified cannot be relabelled, and is not repeated in the envelope.
+	input = matrixTestInput("vllm")
+	input.EngineName = "custom"
+	if _, err := buildInferenceMatrixEnvelope(input); err == nil || err.(cliError).Code != "matrix_engine_mismatch" {
+		t.Fatalf("relabelling a vllm report must be rejected, got %v", err)
+	}
+	input.EngineName = "vllm"
+	if envelope, err = buildInferenceMatrixEnvelope(input); err != nil || envelope["engineName"] != nil {
+		t.Fatalf("matching --engine-name: engineName %v, err %v", envelope["engineName"], err)
+	}
+	if _, err := buildInferenceMatrixEnvelope(matrixTestInput("tgi")); err == nil || err.(cliError).Code != "unsupported_matrix_engine" {
+		t.Fatalf("unknown bench engine must be rejected, got %v", err)
+	}
+}
+
+func TestBuildInferenceMatrixEnvelopeReportsMissingFields(t *testing.T) {
 	input := matrixTestInput("sglang")
 	input.Hardware = nil
 	input.Quantization = ""
 	input.Report["results"] = []any{}
 	input.Report["prefill"] = map[string]any{}
-	_, err = buildInferenceMatrixEnvelope(input)
+	_, err := buildInferenceMatrixEnvelope(input)
 	cliErr, ok := err.(cliError)
 	if !ok || cliErr.Code != "invalid_matrix_payload" {
 		t.Fatalf("expected validation error, got %v", err)

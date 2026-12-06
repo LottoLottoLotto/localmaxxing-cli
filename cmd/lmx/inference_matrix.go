@@ -38,9 +38,12 @@ const (
 	inferenceMatrixEndpoint        = "/api/inference-benchmarks"
 )
 
-// Upstream engines the site accepts. The bench reports remote OpenAI-compatible
-// APIs as "openai_proxy"; those are not local inference and are rejected.
+// Engines llm-inference-bench identifies itself. Any other OpenAI-compatible server
+// is reported as "openai_proxy": the report then names no engine, so the upload must
+// (--engine-name), exactly as a speed test names its engine.
 var inferenceMatrixEngines = map[string]bool{"vllm": true, "sglang": true}
+
+const inferenceMatrixProxyEngine = "openai_proxy"
 
 // Per-request payloads that can make a report megabytes large; the site does not store them.
 var inferenceMatrixHeavyCellKeys = []string{"request_samples", "loop_diagnostics"}
@@ -192,6 +195,7 @@ type inferenceMatrixInput struct {
 	HfID             string
 	ModelRevision    string
 	Quantization     string
+	EngineName       string
 	EngineVersion    string
 	EngineRepository string
 	EngineBuild      string
@@ -224,8 +228,19 @@ func buildInferenceMatrixEnvelope(in inferenceMatrixInput) (map[string]any, erro
 		return nil, cliError{"invalid_matrix_report", "The file is not an llm-inference-bench report: metadata is missing.", []string{"Pass the JSON written by llm_decode_bench.py --output, or a lil-bench result (.json.gz)."}, nil}
 	}
 	engine := stringValue(metadata["engine"])
-	if !inferenceMatrixEngines[engine] {
-		return nil, cliError{"unsupported_matrix_engine", fmt.Sprintf("llm-inference-bench measured engine %q; LocalMaxxing accepts vllm and sglang matrices.", engine), []string{"Run the benchmark directly against a local vLLM or SGLang server, not a hosted API or proxy."}, map[string]any{"engine": engine}}
+	engineName := normalizeEngineName(in.EngineName)
+	switch {
+	case inferenceMatrixEngines[engine]:
+		if engineName != "" && engineName != engine {
+			return nil, cliError{"matrix_engine_mismatch", fmt.Sprintf("--engine-name %s does not match the engine llm-inference-bench measured (%s).", engineName, engine), []string{"Drop --engine-name: the report already names the engine."}, map[string]any{"engine": engine, "engineName": engineName}}
+		}
+		engineName = ""
+	case engine == inferenceMatrixProxyEngine:
+		if engineName == "" {
+			return nil, cliError{"matrix_engine_name_required", "llm-inference-bench could not identify the engine (it measured an OpenAI-compatible server), so the upload must name it.", []string{"Pass --engine-name <engine>, e.g. --engine-name custom, with --engine-version / --engine-repository / --engine-build / --engine-commit as for speed tests.", "Matrices must come from a local server you run, not a hosted API."}, map[string]any{"engine": engine}}
+		}
+	default:
+		return nil, cliError{"unsupported_matrix_engine", fmt.Sprintf("llm-inference-bench measured engine %q; LocalMaxxing accepts vllm, sglang and openai_proxy matrices.", engine), nil, map[string]any{"engine": engine}}
 	}
 
 	report := map[string]any{"metadata": metadata}
@@ -269,6 +284,7 @@ func buildInferenceMatrixEnvelope(in inferenceMatrixInput) (map[string]any, erro
 		"benchmark":     report,
 	}
 	for key, value := range map[string]string{
+		"engineName":       engineName,
 		"engineVersion":    in.EngineVersion,
 		"engineRepository": in.EngineRepository,
 		"engineBuild":      in.EngineBuild,
@@ -753,7 +769,7 @@ func importMatrixReport(source map[string]any, ctx matrixContext, outPath string
 	if ctx.Hardware == nil {
 		return cliError{"missing_remote_hardware", "Importing a matrix requires the measured server's hardware.", []string{"Run lmx hardware --out hardware.json on the benchmark host, then pass --hardware hardware.json."}, nil}
 	}
-	flagVersion, repository, build, commit, err := engineProvenance("", args)
+	flagVersion, repository, build, commit, err := engineProvenance(normalizeEngineName(opt(args, "engine-name")), args)
 	if err != nil {
 		return err
 	}
@@ -766,6 +782,7 @@ func importMatrixReport(source map[string]any, ctx matrixContext, outPath string
 		HfID:             hfID,
 		ModelRevision:    opt(args, "model-revision"),
 		Quantization:     firstNonEmpty(opt(args, "quantization"), ctx.Quantization),
+		EngineName:       opt(args, "engine-name"),
 		EngineVersion:    firstNonEmpty(flagVersion, ctx.EngineVersion),
 		EngineRepository: repository,
 		EngineBuild:      build,
@@ -827,7 +844,7 @@ func inferenceMatrixSummary(payload map[string]any) map[string]any {
 	return map[string]any{
 		"hfId":          payload["hfId"],
 		"quantization":  payload["quantization"],
-		"engine":        metadata["engine"],
+		"engine":        firstNonEmpty(stringValue(payload["engineName"]), stringValue(metadata["engine"])),
 		"engineVersion": payload["engineVersion"],
 		"benchVersion":  metadata["version"],
 		"prefillCells":  len(asObject(benchmark["prefill"])),
