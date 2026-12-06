@@ -204,12 +204,3 @@ func torrentSpecFor(root, infohash, magnet string) (*torrent.TorrentSpec, error)
 	}
 	return spec, nil
 }
-
-// pieceCompletionFor stores piece progress for downloads (resumable across runs).
-func pieceCompletionFor(dir string) (storage.PieceCompletion, error) {
-	completion, err := storage.NewBoltPieceCompletion(dir)
-	if err != nil {
-		return nil, fmt.Errorf("torrent progress database: %w", err)
-	}
-	return completion, nil
-}

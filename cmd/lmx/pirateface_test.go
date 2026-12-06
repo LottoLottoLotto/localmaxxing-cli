@@ -5,23 +5,31 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-// seedPirateFaceTorrent seeds files from a local client and returns a magnet that
-// names the seeder as a peer (x.pe), so no tracker or DHT is needed.
-func seedPirateFaceTorrent(t *testing.T, files map[string]string) (magnet, infohash string, seeder *torrent.Client) {
+// pirateFaceTestCLI replaces pirateFaceCommand with a script that copies files into
+// --local-dir and writes their torrent metadata to --save-torrent, or fails when files
+// is nil. It returns the magnet and infohash for files.
+func pirateFaceTestCLI(t *testing.T, files map[string]string) (magnet, infohash string) {
 	t.Helper()
 	dir := t.TempDir()
+	script := filepath.Join(dir, "pf")
+	previous := pirateFaceCommand
+	pirateFaceCommand = script
+	t.Cleanup(func() { pirateFaceCommand = previous })
+	if files == nil {
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'no peers' >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return "", ""
+	}
 	content := filepath.Join(dir, "model")
 	for name, data := range files {
 		path := filepath.Join(content, filepath.FromSlash(name))
@@ -41,31 +49,30 @@ func seedPirateFaceTorrent(t *testing.T, files map[string]string) (magnet, infoh
 		t.Fatal(err)
 	}
 	mi := metainfo.MetaInfo{InfoBytes: infoBytes}
-	config := torrent.NewDefaultClientConfig()
-	config.DataDir = dir
-	config.Seed = true
-	config.ListenHost = func(string) string { return "127.0.0.1" }
-	config.ListenPort = 0
-	config.NoDHT = true
-	config.DisableUTP = true
-	config.DisableIPv6 = true
-	config.Logger = quietTorrentLogger()
-	config.NoDefaultPortForwarding = true
-	seeder, err = torrent.NewClient(config)
+	meta, err := bencode.Marshal(mi)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { seeder.Close() })
-	seeded, err := seeder.AddTorrent(&mi)
-	if err != nil {
+	metaFile := filepath.Join(dir, "meta.torrent")
+	if err := os.WriteFile(metaFile, meta, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	<-seeded.GotInfo()
-	seeded.VerifyData()
+	body := fmt.Sprintf(`#!/bin/sh
+set -e
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --local-dir) dir="$2"; shift 2 ;;
+    --save-torrent) cp %q "$2"; shift 2 ;;
+    --file) mkdir -p "$dir/$(dirname "$2")"; cp %q/"$2" "$dir/$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+`, metaFile, content)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	hash := mi.HashInfoBytes()
-	link := mi.Magnet(&hash, &info)
-	link.Params = url.Values{"x.pe": {fmt.Sprintf("127.0.0.1:%d", seeder.LocalPort())}}
-	return link.String(), hash.HexString(), seeder
+	return mi.Magnet(&hash, &info).String(), hash.HexString()
 }
 
 // pirateFaceTestServers starts a Hugging Face server (counting file downloads) and a
@@ -110,7 +117,7 @@ func TestModelSnapshotFromPirateFaceSwarmVerifiesAgainstHuggingFace(t *testing.T
 		"tokenizer.json":    `{"vocab":{"x"}}`,
 	}
 	upstream["README.md"] = "readme"
-	magnet, infohash, _ := seedPirateFaceTorrent(t, torrentFiles)
+	magnet, infohash := pirateFaceTestCLI(t, torrentFiles)
 	var listed []map[string]string
 	for name := range torrentFiles {
 		listed = append(listed, map[string]string{"path": name, "sha256": modelPullTestSource(torrentFiles[name]).ExpectedHash})
@@ -148,7 +155,7 @@ func TestModelSnapshotRejectsSwarmBytesThatFailHuggingFaceHash(t *testing.T) {
 	upstream := map[string]string{"model.safetensors": strings.Repeat("good", 5000)}
 	// The listing claims Hugging Face's SHA-256, but the swarm serves other bytes.
 	bad := map[string]string{"model.safetensors": strings.Repeat("evil", 5000)}
-	magnet, infohash, _ := seedPirateFaceTorrent(t, bad)
+	magnet, infohash := pirateFaceTestCLI(t, bad)
 	listed := []map[string]string{{"path": "model.safetensors", "sha256": modelPullTestSource(upstream["model.safetensors"]).ExpectedHash}}
 	hfDownloads := map[string]int{}
 	hf, pf := pirateFaceTestServers(t, upstream, map[string]any{"repoId": "owner/model", "seeders": 1, "files": listed, "infohash": infohash, "magnet": magnet}, hfDownloads)
@@ -169,13 +176,11 @@ func TestModelSnapshotRejectsSwarmBytesThatFailHuggingFaceHash(t *testing.T) {
 }
 
 func TestModelSnapshotFallsBackWhenPirateFaceCannotHelp(t *testing.T) {
-	previous := pirateFaceInfoTimeout
-	pirateFaceInfoTimeout = 2 * time.Second
-	t.Cleanup(func() { pirateFaceInfoTimeout = previous })
 	upstream := map[string]string{"model.safetensors": "weights"}
 	listed := []map[string]string{{"path": "model.safetensors", "sha256": modelPullTestSource(upstream["model.safetensors"]).ExpectedHash}}
 	// No peer ever answers this magnet.
 	deadMagnet := "magnet:?xt=urn:btih:" + strings.Repeat("ab", 20) + "&x.pe=127.0.0.1:9"
+	pirateFaceTestCLI(t, nil)
 	for name, listing := range map[string]map[string]any{
 		"not listed": nil,
 		"no peers":   {"repoId": "owner/model", "seeders": 0, "files": listed, "infohash": strings.Repeat("ab", 20), "magnet": deadMagnet},
