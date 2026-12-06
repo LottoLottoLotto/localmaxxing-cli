@@ -529,9 +529,9 @@ func TestCallOpenAIChatMessagesUsesNativeShellTools(t *testing.T) {
 	}))
 	defer server.Close()
 
-	content, reasoning, _, err := callOpenAIChatMessages(server.URL, "fixture-model", []map[string]any{{"role": "user", "content": "run it"}}, "", 128, 0, 1, nil, true, time.Second)
+	content, reasoning, _, err := callOpenAIChatMessagesContext(context.Background(), server.URL, "fixture-model", []map[string]any{{"role": "user", "content": "run it"}}, "", 128, 0, 1, nil, true, nil, time.Second)
 	if err != nil {
-		t.Fatalf("callOpenAIChatMessages: %v", err)
+		t.Fatalf("callOpenAIChatMessagesContext: %v", err)
 	}
 	if reasoning != "Inspect the files before editing." {
 		t.Fatalf("native tool response reasoning = %q, want vLLM reasoning field", reasoning)
@@ -568,13 +568,13 @@ func TestTerminalAssistantMessagePreservesReasoning(t *testing.T) {
 	}
 }
 
-func TestTerminalDisablesTemplateThinkingOnlyForQwen(t *testing.T) {
-	if !terminalDisablesTemplateThinking("Qwen3.5-9B") {
-		t.Fatal("terminalDisablesTemplateThinking(Qwen3.5-9B) = false, want true")
+func TestBuiltInHarnessKeepsQwenThinkingOffUnlessAsked(t *testing.T) {
+	if thinking := terminalRequestThinking(terminalConfig{thinkingLevel: "off"}, "Qwen3.5-9B"); thinking == nil || *thinking {
+		t.Fatalf("Qwen enable_thinking at level off = %v, want an explicit false", thinking)
 	}
 	for _, model := range []string{"Laguna-S-2.1-IQ4", "fixture-model"} {
-		if terminalDisablesTemplateThinking(model) {
-			t.Fatalf("terminalDisablesTemplateThinking(%q) = true, want false", model)
+		if thinking := terminalRequestThinking(terminalConfig{thinkingLevel: "high"}, model); thinking != nil {
+			t.Fatalf("terminalRequestThinking(%q) = %v, want the template left alone", model, *thinking)
 		}
 	}
 }
@@ -633,13 +633,12 @@ func TestResolveTerminalThinkingLevelUsesEndpointThenPrompt(t *testing.T) {
 
 func TestResolveTerminalThinkingLevelHonorsHarnessReality(t *testing.T) {
 	args := parseArgs([]string{"--thinking-level", "high"})
-	_, _, err := resolveTerminalThinkingLevel(context.Background(), args, "", "Qwen3.8-27B", terminalConfig{}, strings.NewReader(""), io.Discard, false)
-	var cliErr cliError
-	if !errors.As(err, &cliErr) || cliErr.Code != "thinking_level_conflict" {
-		t.Fatalf("error = %#v, want thinking_level_conflict", err)
+	level, source, err := resolveTerminalThinkingLevel(context.Background(), args, "", "Qwen3.8-27B", terminalConfig{}, strings.NewReader(""), io.Discard, false)
+	if err != nil || level != "high" || source != "cli" {
+		t.Fatalf("explicit Qwen resolution = (%q, %q, %v), want (high, cli, nil)", level, source, err)
 	}
 
-	level, source, err := resolveTerminalThinkingLevel(context.Background(), parseArgs(nil), "", "Qwen3.8-27B", terminalConfig{}, strings.NewReader(""), io.Discard, false)
+	level, source, err = resolveTerminalThinkingLevel(context.Background(), parseArgs(nil), "", "Qwen3.8-27B", terminalConfig{}, strings.NewReader(""), io.Discard, false)
 	if err != nil || level != "off" || source != "harness" {
 		t.Fatalf("built-in Qwen resolution = (%q, %q, %v), want (off, harness, nil)", level, source, err)
 	}
@@ -1092,7 +1091,7 @@ func TestWriteTerminalTaskTrace(t *testing.T) {
 		verifierOutput: "reward: 1\n",
 		wallTimeMs:     1234,
 		usage:          terminalTokenUsage{inputTokens: 10, outputTokens: 4, cacheReadTokens: 20, totalTokens: 34, modelCalls: 1},
-		prompt:         terminalSessionSystemPrompt,
+		prompt:         terminalSystemPrompt,
 	}
 	cfg := terminalConfig{traceRoot: traceRoot, args: parseArgs([]string{"eval", "terminal", "run", "--quiet"})}
 	if err := writeTerminalTaskTrace(task, result, cfg); err != nil {
@@ -1235,7 +1234,7 @@ func TestTrimTerminalMessagesCompactsOldTranscriptButKeepsInitialContext(t *test
 		{"role": "user", "content": "recent observation 2"},
 	}
 
-	got := trimTerminalMessagesTo(messages, 120, 4)
+	got := trimTerminalMessagesTo(messages, 500, 4)
 	if len(got) != 7 {
 		t.Fatalf("trimmed message count = %d, want 7: %#v", len(got), got)
 	}
@@ -1392,8 +1391,8 @@ func TestTerminalStagnationTrackerWarnsThenStopsAndResetsOnProgress(t *testing.T
 	if warn, stop := tracker.observe("printf changed", "changed\n[exit=0]"); warn || stop {
 		t.Fatalf("changed interaction should reset stagnation: warn=%v stop=%v", warn, stop)
 	}
-	if tracker.repeats != 1 {
-		t.Fatalf("changed interaction repeats = %d, want 1", tracker.repeats)
+	if tracker.exactRepeats != 1 {
+		t.Fatalf("changed interaction repeats = %d, want 1", tracker.exactRepeats)
 	}
 }
 
@@ -1745,7 +1744,12 @@ func TestRunTerminalTaskPersistsTraceForEarlyBuiltInAgentError(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// The server is up (it lists its models) but rejects the request: a request failure, not an outage.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+			return
+		}
 		http.Error(w, "synthetic upstream failure", http.StatusServiceUnavailable)
 	}))
 	defer server.Close()

@@ -239,11 +239,22 @@ all uploaded trace content in the full bundle.
 
 For long agent-driven runs, always pass a unique `--run-dir`; `--resume auto` is
 then the default. Each task result and `run.json` are atomically persisted before
-`terminal_task_done`. Restart the exact command to reuse `scored: true` tasks;
-unscored tasks rerun, while changed manifests, model/endpoint identity, hardware,
-or execution options fail with `checkpoint_mismatch`. A checkpoint already marked
-`submitted` fails with `checkpoint_already_submitted`; use a new run directory
-with `--resume none` for an intentional fresh rerun of the same shard.
+`terminal_task_done`. Restart the same command to reuse `scored: true` tasks;
+unscored tasks rerun, while changed manifests, model identity, hardware, or
+execution options fail with `checkpoint_mismatch` (before any bundle is fetched,
+so `--detach` reports it too). Only `--base-url` may differ, for a server that
+came back on another address. A checkpoint already marked `submitted` fails with
+`checkpoint_already_submitted`; use a new run directory with `--resume none` for
+an intentional fresh rerun of the same shard.
+
+If the model server stops answering, the run waits up to 5 minutes
+(`terminal_endpoint_down`, then `terminal_endpoint_recovered`). If it stays down
+the run ends with `endpoint_unavailable` and `terminal_eval_interrupted`; the
+interrupted task is unscored and the remaining tasks were never started, so the
+same command with `--resume auto` continues once the server is back.
+
+`lmx eval terminal submit <run-dir> --dry-run --out payload.json` builds the
+exact submission payload from a completed run and sends nothing.
 
 With `--json-status`, parse stderr only as JSONL. Human prose is suppressed and
 stdout stays empty unless `--json` requests one final JSON document. Treat

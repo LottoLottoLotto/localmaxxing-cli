@@ -12397,6 +12397,7 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --model <hfId>           HuggingFace model ID
   --hf-id <hfId>           Canonical HuggingFace model ID for deferred terminal submit
   --backend <name>         Accelerator backend (cuda, rocm, tt-metal): picks the hardware lmx detects for a local endpoint; lm-eval backend for eval lm-eval
+  --engine-name <name>     speed-test matrix run/import: the engine, when llm-inference-bench could not identify it (report engine "openai_proxy"), e.g. custom
   --engine-version <value> Engine release/version used for the speed test
   --engine-repository <url>
                            Source repository used for the speed test; defaults for FreeToken, NInfer and Strata
@@ -12420,16 +12421,16 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --follow                Continue streaming terminal events until the persisted job reaches a terminal state
   --dataset <slug>        Terminal eval dataset slug; required for deferred submit
   --shard-index <n>       Deferred terminal submit: retry only shard N from a full checkpoint, or identify an isolated shard
-  --max-turns <n>         Requested turn cap; built-in/Terminus enforce it, arbitrary --agent-cmd only receives the env value and is not enforced (default: task manifest, then 50)
-  --max-tokens <n>        Terminal model completion cap (default: 16384; retry: 8192)
-  --agent-timeout <sec>   Terminal whole-agent timeout (default: task manifest, then 900 seconds)
+  --max-turns <n>         Requested turn cap; built-in/Terminus enforce it, arbitrary --agent-cmd only receives the env value and is not enforced (default: task manifest, then 200)
+  --max-tokens <n>        Terminal model completion cap (default: 16384, doubled after a reply that ends inside reasoning; retry: 8192)
+  --agent-timeout <sec>   Terminal whole-agent timeout (default: task manifest, then 14400 seconds)
   --agent <name>          Terminal eval built-in agent backend: terminus-2 uses Harbor Terminus-2
   --agent-cmd <cmd>       Terminal eval external agent command; gets LMX_TERMINAL_* env vars
   --agent-execution <m>   External agent execution: host (default), container, or routed-shell
   --agent-name <name>     Label for external terminal agent submissions (default: external-agent)
-  --thinking-level <level> Thinking used by the evaluated model: off, on, low, medium, high, xhigh, or auto; inferred or prompted when omitted
+  --thinking-level <level> Thinking used by the evaluated model: off, on, low, medium, high, xhigh, or auto; inferred or prompted when omitted. The built-in harness runs Qwen models with thinking off unless a level is passed
   --container-base-url <url> Base URL visible from task containers for container-native agents
-  --command-timeout <sec> Terminal per-shell-command timeout (default: 300 seconds, capped by remaining agent time)
+  --command-timeout <sec> Terminal per-shell-command timeout (default: 1800 seconds, capped by remaining agent time)
   --endpoint-timeout-seconds <n> Terminal model request timeout (default: 600; first attempt reserves retry time)
   --trace-dir <dir>       Save per-terminal-task traces locally: transcript.md, verifier.txt, prompt.txt, result.json, and external agent logs
   --keep-images           Keep the terminal task images lmx builds and their build cache (default: both removed after each task)

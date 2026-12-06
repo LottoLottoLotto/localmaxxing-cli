@@ -515,10 +515,14 @@ func submitRecordedTerminalRun(args cliArgs, root string) error {
 			replay.opts[k] = v
 		}
 	}
-	for _, f := range []string{"json", "json-status", "quiet", "dry-run"} {
+	for _, f := range []string{"json", "json-status", "quiet"} {
 		if hasFlag(args, f) {
 			replay.flags[f] = true
 		}
+	}
+	if hasFlag(args, "dry-run") {
+		// Not the run's own --dry-run, which stops at the preflight: build the whole payload and send nothing.
+		replay.flags["submit-dry-run"] = true
 	}
 	replay.flags["submit"] = true
 	for k := range replay.opts {

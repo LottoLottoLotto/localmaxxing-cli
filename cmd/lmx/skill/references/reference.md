@@ -87,15 +87,18 @@ Eval shards and Terminal-Bench:
 - `--dataset <slug>`: Terminal eval dataset slug.
 - `--hf-id <hfId>`: canonical HuggingFace model ID for deferred terminal submit.
 - `--shard-index <n>`: retry only shard N from an original full canonical Terminal-Bench 2.1 or CRUDbench checkpoint, retaining its stable content-based `runConfig.fullCheckpointId` and full-checkpoint totals. The entire checkpoint is validated before selecting that shard. Omit to submit all canonical shards. Required for isolated checkpoints/noncanonical datasets; isolated shards do not claim full-checkpoint identity.
-- `--max-turns <n>`: resolved Terminal eval turn cap. The built-in loop and Terminus-2 enforce it; arbitrary `--agent-cmd` wrappers only receive `LMX_TERMINAL_MAX_TURNS`, with enforcement reported as `not-enforced`.
-- `--max-tokens <n>`: Terminal model completion cap; default 16,384 and 8,192 on retry. An explicit value applies to both attempts.
-- `--agent-timeout <sec>`: Terminal eval whole-agent timeout.
+- `--max-turns <n>`: resolved Terminal eval turn cap; default is the task manifest's, then 200. The built-in loop and Terminus-2 enforce it; arbitrary `--agent-cmd` wrappers only receive `LMX_TERMINAL_MAX_TURNS`, with enforcement reported as `not-enforced`.
+- `--max-tokens <n>`: Terminal model completion cap; default 16,384 and 8,192 on retry. A reply that ends inside reasoning with no answer is not counted as malformed: the next call gets twice the default, and the task stops after four such replies in a row. An explicit value applies to every attempt.
+- `--agent-timeout <sec>`: Terminal eval whole-agent timeout; default is the task manifest's, then 14,400 seconds.
 - `--agent <name>`: built-in terminal agent backend; `terminus-2` uses the embedded Harbor adapter.
 - `--agent-cmd <cmd>`: external agent command with `LMX_TERMINAL_*` task, routing, model-auth, requested-turn-cap, and enforced-timeout environment variables.
 - `--agent-execution <m>`: `host`, `container`, or `routed-shell`; default `host`.
 - `--agent-name <name>`: external terminal agent label; default `external-agent`.
 - `--container-base-url <url>`: base URL visible from task containers.
-- `--command-timeout <sec>`: terminal per-shell-command timeout; default 300 seconds, capped by the remaining whole-agent time.
+- `--command-timeout <sec>`: terminal per-shell-command timeout; default 1,800 seconds, capped by the remaining whole-agent time.
+- `--thinking-level <level>`: thinking used by the evaluated model, recorded with the submission. The built-in harness sends `enable_thinking=false` to Qwen models by default; passing `on`/`low`/`medium`/`high`/`xhigh`/`auto` sends `enable_thinking=true` instead.
+- Built-in agent behaviour: while the agent repeats the same commands without a different outcome it is warned, sampled at temperature 0.7 until it moves on, and stopped if the loop continues (6 identical command-and-result turns, or 30 identical command batches). Old turns are replaced by a one-line-per-turn digest once the conversation exceeds its budget. Binary command output is shown to the model as `[binary data: N bytes omitted]`.
+- Endpoint outages: when the model server stops answering, the run waits up to 5 minutes for it; if it stays down the run stops with `endpoint_unavailable` and the remaining tasks stay pending. `--resume auto` accepts a different `--base-url` for the same run directory.
 - `--endpoint-timeout-seconds <n>`: Terminal model request timeout; default 600 seconds. The first attempt reserves part of the remaining task budget for retry.
 - `--trace-dir <dir>`: save per-task `transcript.md`, `verifier.txt`, `prompt.txt`, `instruction.txt`, `result.json` with `wallTimeMs`/`tokenUsage`, and external agent logs.
 - `--keep-images`: keep the terminal task images lmx builds, and their build cache (default: after each task lmx removes the image it built and the build-cache records that build created, since a task can need several GB). Kept images are named by their build context and reused by later runs.

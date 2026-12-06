@@ -36,8 +36,6 @@ import (
 
 const terminalSystemPrompt = "You control a Linux terminal. Each reply MUST contain exactly one ```bash fenced block containing one or more non-interactive shell commands, which will be executed; stdout/stderr/exit code are returned. Prefer batching related inspection/edit/test commands instead of spending one model turn per tiny command. When the task is complete, reply with the single token TASK_COMPLETE and no code block. If you need Python/Ruby/Node/etc., run it from bash with a heredoc (for example: python3 <<'PY' ... PY). Avoid dumping huge files; inspect with head/tail/grep/scripts. Bound password crackers and deliberately long-running commands yourself with timeout, but do not prematurely cap package installs, builds, or tests unless they are clearly stuck."
 
-const terminalSessionSystemPrompt = "You control a persistent Linux shell session inside a container. State persists across replies: your working directory, environment variables, and background jobs carry over from one command block to the next. Each reply MUST contain exactly one ```bash fenced block containing one or more non-interactive shell commands, which are executed in that same shell; stdout/stderr and exit code are returned. Prefer batching related inspection/edit/test commands instead of spending one model turn per tiny command. When the task is complete, reply with the single token TASK_COMPLETE and no code block. If you need Python/Ruby/Node/etc., run it from bash with a heredoc (for example: python3 <<'PY' ... PY). Avoid dumping huge files; inspect with head/tail/grep/scripts. Bound password crackers and deliberately long-running commands yourself with timeout, but do not prematurely cap package installs, builds, or tests unless they are clearly stuck. Never run foreground servers; start them in the background and verify them."
-
 const terminalNativeSystemPrompt = "You control a Linux terminal through the available tools read_file, edit_file, write_file, and terminal. Use read_file with a path argument to inspect files. Prefer edit_file with path, old_text, and new_text arguments for a unique surgical replacement. Use write_file with path and content arguments only when replacing a complete file is appropriate. Use terminal with a command argument for tests, directory listings, and other non-interactive shell commands. Do not emit bash code blocks and do not call any unlisted tool. Keep explanations outside tool arguments. Tool results, including stdout, stderr, and exit code, are returned after each call. Prefer completing the next concrete action instead of repeatedly reading an unchanged file. When the task is complete, reply with the single token TASK_COMPLETE and do not call a tool. Never run foreground servers; start them in the background and verify them."
 
 const terminalNativeSessionSystemPrompt = "You control a persistent Linux shell session inside a container through the available tools read_file, edit_file, write_file, and terminal. State persists across tool calls: your working directory, environment variables, and background jobs carry over. Use read_file with a path argument to inspect files. Prefer edit_file with path, old_text, and new_text arguments for a unique surgical replacement. Use write_file with path and content arguments only when replacing a complete file is appropriate. Use terminal with a command argument for tests, directory listings, and other non-interactive shell commands. Do not emit bash code blocks and do not call any unlisted tool. Keep explanations outside tool arguments. Tool results, including stdout, stderr, and exit code, are returned after each call. Prefer completing the next concrete action instead of repeatedly reading an unchanged file. When the task is complete, reply with the single token TASK_COMPLETE and do not call a tool. Never run foreground servers; start them in the background and verify them."
@@ -198,6 +196,8 @@ type terminalConfig struct {
 	runLabel                       string
 	thinkingLevel                  string
 	thinkingSource                 string
+	endpointRecoveryWait           time.Duration
+	endpointProbeInterval          time.Duration
 }
 
 var (
@@ -287,12 +287,13 @@ func resolveTerminalThinkingLevel(ctx context.Context, args cliArgs, baseURL, mo
 	if cfg.oracle {
 		return "not-applicable", "oracle", nil
 	}
-	// The built-in terminal harness explicitly sends enable_thinking=false for
-	// Qwen models. External agents own their request configuration, so their
-	// served model or endpoint metadata must identify the effective level.
-	if cfg.agentCommand == "" && terminalDisablesTemplateThinking(model) {
+	// The built-in terminal harness controls Qwen template thinking through
+	// chat_template_kwargs: off unless --thinking-level asks for it. External
+	// agents own their request configuration, so their served model or endpoint
+	// metadata must identify the effective level.
+	if cfg.agentCommand == "" && terminalControlsTemplateThinking(model) {
 		if explicitLevel != "" && explicitLevel != "off" {
-			return "", "", cliError{"thinking_level_conflict", "The built-in terminal harness disables Qwen template thinking.", []string{"Use --thinking-level off.", "Use an external agent configured for the desired thinking level."}, map[string]any{"model": model, "thinkingLevel": explicitLevel}}
+			return explicitLevel, "cli", nil
 		}
 		return "off", "harness", nil
 	}
@@ -897,7 +898,7 @@ func runTerminalEval(args cliArgs, forceOracle bool) error {
 		if err != nil {
 			return err
 		}
-		if submit && apiKey(args) == "" {
+		if submit && !hasFlag(args, "submit-dry-run") && apiKey(args) == "" {
 			return missingAPIKey("--api-key or LMX_API_KEY is required for eval terminal --submit")
 		}
 		if rawBaseURL != "" && opt(args, "quantization") == "" && resolvedQuant == "" {
@@ -954,6 +955,9 @@ func runTerminalEval(args cliArgs, forceOracle bool) error {
 		return writeOrPrintJSON("terminal_eval_preflight", args, plan)
 	}
 
+	if err := precheckTerminalLiveCheckpoint(args, dataset, baseURL, callModel, hfID, resolvedQuant, resolvedQuantFormat, hardware, cfg); err != nil {
+		return err
+	}
 	bundles, cleanup, shardIndex, err := acquireTerminalBundles(ctx, args, dataset, localDir)
 	if cleanup != "" {
 		defer os.RemoveAll(cleanup)
@@ -989,6 +993,12 @@ func runTerminalEval(args cliArgs, forceOracle bool) error {
 	printStatus(args, "terminal_eval_start", startFields)
 	results, err := runTerminalBundles(ctx, args, bundles, baseURL, callModel, cfg, concurrency, resumed, checkpoint)
 	if err != nil {
+		var cliErr cliError
+		if errors.As(err, &cliErr) && cliErr.Code == "endpoint_unavailable" {
+			_ = checkpoint.interrupt()
+			printStatus(args, "terminal_eval_interrupted", map[string]any{"runDir": opt(args, "run-dir"), "resumable": opt(args, "run-dir") != "", "reason": cliErr.Code})
+			return err
+		}
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			_ = checkpoint.interrupt()
 			printStatus(args, "terminal_eval_interrupted", map[string]any{"runDir": opt(args, "run-dir"), "resumable": opt(args, "run-dir") != ""})
@@ -1147,6 +1157,24 @@ func runTerminalEval(args cliArgs, forceOracle bool) error {
 	}
 	if notes := opt(args, "notes"); notes != "" {
 		payload["notes"] = notes
+	}
+	if hasFlag(args, "submit-dry-run") {
+		// Everything a submission sends, built from the saved run, with no request made.
+		fields := map[string]any{"dataset": dataset, "shardIndex": shardIndex, "tasks": len(submitResults), "correct": stats.correct, "artifacts": len(submitArtifacts), "endpoint": apiURL(args) + "/api/benchmarks/" + url.PathEscape(dataset) + "/submit"}
+		if data, err := json.Marshal(payload); err == nil {
+			fields["payloadBytes"] = len(data)
+		}
+		if outPath != "" {
+			if err := writeJSON(outPath, payload); err != nil {
+				return err
+			}
+			fields["payloadOut"] = outPath
+		}
+		printInfo(args, "terminal_submit_dry_run", fields)
+		if humanOutput(args) {
+			fmt.Println("Dry run only — the submission payload was built locally; no network request was made.")
+		}
+		return nil
 	}
 	value, err := fetchJSONContext(ctx, "POST", apiURL(args)+"/api/benchmarks/"+url.PathEscape(dataset)+"/submit", apiKey(args), payload)
 	if err != nil {
@@ -1311,6 +1339,45 @@ func terminalLiveCheckpointFingerprint(identity map[string]any) (string, map[str
 	return hex.EncodeToString(sum[:]), fields, nil
 }
 
+// precheckTerminalLiveCheckpoint rejects a resume whose options differ from the
+// checkpoint before the task bundles are fetched, so a wrong flag fails within
+// a moment (and a detached launch can report it) instead of after the download.
+// The task list and shard are compared once the bundles are known.
+func precheckTerminalLiveCheckpoint(args cliArgs, dataset string, baseURL, callModel, hfID, quantization, quantFormat string, hardware any, cfg terminalConfig) error {
+	runDir := opt(args, "run-dir")
+	if runDir == "" || opt(args, "resume") == "none" {
+		return nil
+	}
+	root, err := filepath.Abs(runDir)
+	if err != nil {
+		return nil
+	}
+	saved, err := loadTerminalLiveCheckpointFile(root)
+	if err != nil || len(saved.FingerprintFields) == 0 {
+		return nil
+	}
+	_, current, err := terminalLiveCheckpointFingerprint(terminalLiveCheckpointIdentity(args, dataset, saved.ShardIndex, nil, baseURL, callModel, hfID, quantization, quantFormat, hardware, cfg))
+	if err != nil {
+		return nil
+	}
+	var changed []string
+	for _, field := range terminalChangedFingerprintFields(saved.FingerprintFields, current) {
+		switch field {
+		case "tasks", "shardIndex", "baseUrl", "containerBaseUrl":
+		case "hardware":
+			if saved.FingerprintFields["hardware"] != nullFingerprintField {
+				changed = append(changed, field)
+			}
+		default:
+			changed = append(changed, field)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	return cliError{"checkpoint_mismatch", "The terminal checkpoint does not match this run configuration and task manifest.", []string{"Resume with the exact original model, options, hardware, dataset, and shard; only --base-url may differ.", "Use a new --run-dir to rerun with different inputs."}, map[string]any{"runDir": root, "changedFields": changed}}
+}
+
 func terminalChangedFingerprintFields(expected, actual map[string]string) []string {
 	if len(expected) == 0 {
 		return nil
@@ -1400,12 +1467,18 @@ func openTerminalLiveCheckpoint(args cliArgs, dataset string, shardIndex int, bu
 			store.state.Fingerprint, store.state.FingerprintFields = fingerprint, fingerprintFields
 			printStatus(args, "terminal_checkpoint_hardware_added", map[string]any{"runDir": root})
 		}
+		if terminalEndpointMovedOnly(store.state.FingerprintFields, fingerprintFields) {
+			// A restarted server often comes back on another port. Where the model is served is not what
+			// the run measures; the model, options and tasks still have to match.
+			store.state.Fingerprint, store.state.FingerprintFields = fingerprint, fingerprintFields
+			printStatus(args, "terminal_checkpoint_endpoint_changed", map[string]any{"runDir": root, "baseUrl": baseURL})
+		}
 		if store.state.Version != terminalLiveCheckpointVersion || store.state.Fingerprint != fingerprint || !slicesEqual(store.state.TaskIDs, taskIDs) {
 			details := map[string]any{"runDir": root, "expectedFingerprint": store.state.Fingerprint, "actualFingerprint": fingerprint}
 			if changedFields := terminalChangedFingerprintFields(store.state.FingerprintFields, fingerprintFields); len(changedFields) > 0 {
 				details["changedFields"] = changedFields
 			}
-			return nil, nil, cliError{"checkpoint_mismatch", "The terminal checkpoint does not match this run configuration and task manifest.", []string{"Resume with the exact original model, endpoint, options, hardware, dataset, and shard.", "Use a new --run-dir to rerun with different inputs."}, details}
+			return nil, nil, cliError{"checkpoint_mismatch", "The terminal checkpoint does not match this run configuration and task manifest.", []string{"Resume with the exact original model, options, hardware, dataset, and shard; only --base-url may differ.", "Use a new --run-dir to rerun with different inputs."}, details}
 		}
 		if store.state.State == "submitted" {
 			return nil, nil, cliError{"checkpoint_already_submitted", "This terminal checkpoint already has a successful submission receipt.", []string{"Read the saved result.json receipt.", "Use a new --run-dir to rerun and submit the same shard again intentionally."}, map[string]any{"runDir": root, "resultPath": filepath.Join(root, "result.json")}}
@@ -3188,6 +3261,15 @@ func runTerminalBundles(ctx context.Context, args cliArgs, bundles []terminalBun
 	var wg sync.WaitGroup
 	var persistMu sync.Mutex
 	var persistErr error
+	endpointErr := ""
+	recordEndpointDown := func(detail string) {
+		persistMu.Lock()
+		defer persistMu.Unlock()
+		if endpointErr == "" {
+			endpointErr = detail
+			cancelDispatch()
+		}
+	}
 	recordPersistError := func(err error) {
 		persistMu.Lock()
 		defer persistMu.Unlock()
@@ -3229,6 +3311,11 @@ func runTerminalBundles(ctx context.Context, args cliArgs, bundles []terminalBun
 						return
 					}
 					printStatus(args, "terminal_task_done", map[string]any{"taskId": b.Task.ID, "pass": results[idx].pass, "scored": results[idx].scored, "turns": terminalTaskTurnsValue(results[idx]), "wallTimeMs": results[idx].wallTimeMs, "tokenUsage": results[idx].usage.toMap()})
+					if results[idx].errCode == "endpoint_unavailable" {
+						// Every later task would fail the same way; leave them pending for a resume.
+						recordEndpointDown(results[idx].errText)
+						return
+					}
 				}
 			}
 		}()
@@ -3248,6 +3335,9 @@ sendJobs:
 	wg.Wait()
 	if persistErr != nil {
 		return nil, cliError{"checkpoint_write_failed", "Could not persist terminal task state.", []string{"Check --run-dir permissions and available disk space, then rerun with --resume auto."}, map[string]any{"runDir": opt(args, "run-dir"), "error": persistErr.Error()}}
+	}
+	if endpointErr != "" {
+		return nil, cliError{"endpoint_unavailable", "The model endpoint went down; the run stopped and the remaining tasks stay pending.", []string{"Restart the OpenAI-compatible server, then rerun the same command with --resume auto; --base-url may point at its new address."}, map[string]any{"runDir": opt(args, "run-dir"), "baseUrl": baseURL, "detail": endpointErr}}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -3679,6 +3769,9 @@ func runTerminalTask(ctx context.Context, task terminalTask, bundleDir, baseURL,
 			return persistTerminalTaskErrorTrace(task, result, cfg)
 		}
 	} else if cfg.shellMode == "stateless" {
+		if cfg.nativeTools {
+			result.prompt = terminalNativeSystemPrompt
+		}
 		turns, transcript, usage, err := runTerminalAgentLoop(ctx, task, containerName, baseURL, model, cfg)
 		result.turns = turns
 		result.transcript = transcript
@@ -3694,7 +3787,10 @@ func runTerminalTask(ctx context.Context, task terminalTask, bundleDir, baseURL,
 			printStatus(cfg.args, "terminal_agent_timeout", map[string]any{"taskId": task.ID, "timeoutSec": terminalAgentTimeoutSec(cfg, task), "proceedingToVerifier": true})
 		}
 	} else {
-		result.prompt = terminalSessionSystemPrompt
+		result.prompt = terminalJSONPrompt(task.Instruction, "")
+		if cfg.nativeTools {
+			result.prompt = terminalNativeSessionSystemPrompt
+		}
 		turns, transcript, usage, err := runTerminalAgentLoopSession(ctx, task, containerName, baseURL, model, cfg)
 		result.turns = turns
 		result.transcript = transcript
@@ -4060,27 +4156,58 @@ func terminalCommandFromKeystrokes(keystrokes string) (string, bool) {
 	return strings.TrimRight(keystrokes, "\r\n"), true
 }
 
+// Consecutive no-progress turns before the agent is warned, then stopped. The
+// command-only limits are looser: polling a long job repeats a command while
+// its output moves.
+const (
+	terminalStagnationWarnRepeats        = 3
+	terminalStagnationStopRepeats        = 6
+	terminalStagnationCommandWarnRepeats = 10
+	terminalStagnationCommandStopRepeats = 30
+	// Sampling temperature floor while the agent is stuck: at temperature 0 the
+	// same context yields the same reply, so a warning alone cannot break a loop.
+	terminalStagnationTemperature = 0.7
+)
+
+const terminalStagnationPrompt = "No progress: you keep repeating the same commands without a different outcome. Do not repeat them again; change your approach or finish the task."
+
+// Memory addresses change on every run of an otherwise identical failure.
+var terminalVolatileOutputPattern = regexp.MustCompile(`0x[0-9a-fA-F]+|@[0-9a-fA-F]{8,}`)
+
+// terminalStagnationTracker counts consecutive turns that make no progress:
+// the same commands with the same result, or the same commands over and over
+// whatever they print.
 type terminalStagnationTracker struct {
-	fingerprint [sha256.Size]byte
-	repeats     int
-	initialized bool
+	exact          [sha256.Size]byte
+	command        [sha256.Size]byte
+	exactRepeats   int
+	commandRepeats int
 }
 
 func (tracker *terminalStagnationTracker) observe(command, observation string) (warn, stop bool) {
-	hash := sha256.New()
-	_, _ = io.WriteString(hash, command)
-	_, _ = io.WriteString(hash, "\x00")
-	_, _ = io.WriteString(hash, observation)
-	var fingerprint [sha256.Size]byte
-	copy(fingerprint[:], hash.Sum(nil))
-	if tracker.initialized && fingerprint == tracker.fingerprint {
-		tracker.repeats++
+	exact := sha256.Sum256([]byte(command + "\x00" + terminalVolatileOutputPattern.ReplaceAllString(observation, "<addr>")))
+	if tracker.exactRepeats > 0 && exact == tracker.exact {
+		tracker.exactRepeats++
 	} else {
-		tracker.fingerprint = fingerprint
-		tracker.repeats = 1
-		tracker.initialized = true
+		tracker.exact, tracker.exactRepeats = exact, 1
 	}
-	return tracker.repeats == 3, tracker.repeats >= 6
+	commandSum := sha256.Sum256([]byte(command))
+	switch {
+	case strings.TrimSpace(command) == "":
+		tracker.commandRepeats = 0
+	case tracker.commandRepeats > 0 && commandSum == tracker.command:
+		tracker.commandRepeats++
+	default:
+		tracker.command, tracker.commandRepeats = commandSum, 1
+	}
+	warn = tracker.exactRepeats == terminalStagnationWarnRepeats || tracker.commandRepeats == terminalStagnationCommandWarnRepeats
+	stop = tracker.exactRepeats >= terminalStagnationStopRepeats || tracker.commandRepeats >= terminalStagnationCommandStopRepeats
+	return warn, stop
+}
+
+// stuck reports whether the agent has been warned and has not moved on since.
+func (tracker *terminalStagnationTracker) stuck() bool {
+	return tracker.exactRepeats >= terminalStagnationWarnRepeats || tracker.commandRepeats >= terminalStagnationCommandWarnRepeats
 }
 
 func runTerminalAgentLoop(ctx context.Context, task terminalTask, containerName, baseURL, model string, cfg terminalConfig) (int, string, terminalTokenUsage, error) {
@@ -4089,11 +4216,12 @@ func runTerminalAgentLoop(ctx context.Context, task terminalTask, containerName,
 		systemPrompt = terminalNativeSystemPrompt
 	}
 	messages := []map[string]any{{"role": "system", "content": systemPrompt}, {"role": "user", "content": task.Instruction}}
-	maxTurns := firstPositive(cfg.maxTurns, task.Agent.MaxTurns, 50)
+	maxTurns := terminalAgentMaxTurns(cfg, task)
 	timeoutSec := terminalAgentTimeoutSec(cfg, task)
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	var transcript strings.Builder
 	nonConforming := 0
+	truncated := 0
 	usage := terminalTokenUsage{}
 	stagnation := terminalStagnationTracker{}
 	for turn := 1; turn <= maxTurns && time.Now().Before(deadline); turn++ {
@@ -4101,23 +4229,21 @@ func runTerminalAgentLoop(ctx context.Context, task terminalTask, containerName,
 			return turn - 1, transcript.String(), usage, ctx.Err()
 		}
 		messages = trimTerminalMessages(messages)
-		requestTimeout := terminalModelRequestTimeout(cfg, deadline, true)
-		content, reasoning, callUsage, err := callTerminalModelWithHeartbeatContext(ctx, cfg, task.ID, turn, "initial", deadline, func() (string, string, terminalTokenUsage, error) {
-			return callOpenAIChatMessagesContext(ctx, baseURL, model, messages, cfg.apiKey, terminalModelMaxTokens(cfg, false), cfg.temperature, cfg.topP, nil, cfg.nativeTools, requestTimeout)
-		})
+		content, reasoning, callUsage, err := callTerminalAgentTurn(ctx, cfg, task.ID, turn, deadline, baseURL, model, &messages, terminalTurnTemperature(cfg, &stagnation), terminalTurnMaxTokens(cfg, truncated))
 		usage.add(callUsage)
 		if err != nil {
-			firstErr := err
-			messages = trimTerminalMessagesForRetry(messages)
-			retryTimeout := terminalModelRequestTimeout(cfg, deadline, false)
-			content, reasoning, callUsage, err = callTerminalModelWithHeartbeatContext(ctx, cfg, task.ID, turn, "retry", deadline, func() (string, string, terminalTokenUsage, error) {
-				return callOpenAIChatMessagesContext(ctx, baseURL, model, messages, cfg.apiKey, terminalModelMaxTokens(cfg, true), cfg.temperature, cfg.topP, nil, cfg.nativeTools, retryTimeout)
-			})
-			usage.add(callUsage)
-			if err != nil {
-				return turn - 1, transcript.String(), usage, terminalModelCallFailure(task.ID, deadline, firstErr, err)
-			}
+			return turn - 1, transcript.String(), usage, err
 		}
+		if terminalReplyTruncated(content, reasoning) {
+			truncated++
+			terminalTraceHeader(&transcript, turn, reasoning, content)
+			if stop := terminalNoteTruncatedReply(cfg, task.ID, turn, truncated, &transcript); stop {
+				return turn - 1, transcript.String(), usage, nil
+			}
+			messages = append(messages, terminalTruncatedReplyMessages()...)
+			continue
+		}
+		truncated = 0
 		cmdText, found := extractTerminalCommand(content)
 		if cfg.nativeTools {
 			cmdText, found = extractNativeTerminalCommand(content, reasoning)
@@ -4183,7 +4309,7 @@ func runTerminalAgentLoop(ctx context.Context, task terminalTask, containerName,
 			observation := truncateString(combinedObservation.String(), terminalModelObservationLimit)
 			warn, stop := stagnation.observe(cmdText, observation)
 			if warn {
-				messages = append(messages, map[string]any{"role": "user", "content": "No progress: you have repeated the same command and received the same result three times. Do not repeat it again; change your approach or finish the task."})
+				messages = append(messages, map[string]any{"role": "user", "content": terminalStagnationPrompt})
 				transcript.WriteString("## Note\nRepeated command and result detected; instructed the model to change approach.\n")
 				printStatus(cfg.args, "terminal_agent_stagnation_warning", map[string]any{"taskId": task.ID, "turn": turn})
 			}
@@ -4211,7 +4337,7 @@ func runTerminalAgentLoop(ctx context.Context, task terminalTask, containerName,
 			messages = append(messages, map[string]any{"role": "user", "content": observation})
 			warn, stop := stagnation.observe(cmdText, observation)
 			if warn {
-				messages = append(messages, map[string]any{"role": "user", "content": "No progress: you have repeated the same command and received the same result three times. Do not repeat it again; change your approach or finish the task."})
+				messages = append(messages, map[string]any{"role": "user", "content": terminalStagnationPrompt})
 				transcript.WriteString("## Note\nRepeated command and result detected; instructed the model to change approach.\n")
 				printStatus(cfg.args, "terminal_agent_stagnation_warning", map[string]any{"taskId": task.ID, "turn": turn})
 			}
@@ -4444,6 +4570,7 @@ func runTerminalAgentLoopSession(ctx context.Context, task terminalTask, contain
 	cmdTimeout := time.Duration(terminalCommandTimeoutSec(cfg)) * time.Second
 	var transcript strings.Builder
 	nonConforming := 0
+	truncated := 0
 	usage := terminalTokenUsage{}
 	stagnation := terminalStagnationTracker{}
 	terminalState := ""
@@ -4452,25 +4579,22 @@ func runTerminalAgentLoopSession(ctx context.Context, task terminalTask, contain
 			return turn - 1, transcript.String(), usage, ctx.Err()
 		}
 		messages = trimTerminalMessages(messages)
-		requestTimeout := terminalModelRequestTimeout(cfg, deadline, true)
-		content, reasoning, callUsage, err := callTerminalModelWithHeartbeatContext(ctx, cfg, task.ID, turn, "initial", deadline, func() (string, string, terminalTokenUsage, error) {
-			return callOpenAIChatMessagesContext(ctx, baseURL, model, messages, cfg.apiKey, terminalModelMaxTokens(cfg, false), cfg.temperature, cfg.topP, nil, cfg.nativeTools, requestTimeout)
-		})
+		content, reasoning, callUsage, err := callTerminalAgentTurn(ctx, cfg, task.ID, turn, deadline, baseURL, model, &messages, terminalTurnTemperature(cfg, &stagnation), terminalTurnMaxTokens(cfg, truncated))
 		usage.add(callUsage)
 		if err != nil {
-			firstErr := err
-			messages = trimTerminalMessagesForRetry(messages)
-			retryTimeout := terminalModelRequestTimeout(cfg, deadline, false)
-			content, reasoning, callUsage, err = callTerminalModelWithHeartbeatContext(ctx, cfg, task.ID, turn, "retry", deadline, func() (string, string, terminalTokenUsage, error) {
-				return callOpenAIChatMessagesContext(ctx, baseURL, model, messages, cfg.apiKey, terminalModelMaxTokens(cfg, true), cfg.temperature, cfg.topP, nil, cfg.nativeTools, retryTimeout)
-			})
-			usage.add(callUsage)
-			if err != nil {
-				return turn - 1, transcript.String(), usage, terminalModelCallFailure(task.ID, deadline, firstErr, err)
-			}
+			return turn - 1, transcript.String(), usage, err
 		}
 
 		terminalTraceHeader(&transcript, turn, reasoning, content)
+		if terminalReplyTruncated(content, reasoning) {
+			truncated++
+			if stop := terminalNoteTruncatedReply(cfg, task.ID, turn, truncated, &transcript); stop {
+				return turn - 1, transcript.String(), usage, nil
+			}
+			messages = append(messages, terminalTruncatedReplyMessages()...)
+			continue
+		}
+		truncated = 0
 		response, foundJSON := parseTerminalAgentResponse(content, cfg.nativeTools)
 		if !foundJSON {
 			cmdText, foundBash := extractTerminalCommand(content)
@@ -4577,10 +4701,10 @@ func runTerminalAgentLoopSession(ctx context.Context, task terminalTask, contain
 			printStatus(cfg.args, "terminal_turn", fields)
 		}
 		terminalState = truncateString(observation.String(), terminalModelObservationLimit)
-		warn, stop := stagnation.observe("", terminalState)
+		warn, stop := stagnation.observe(strings.Join(nativeCommands, "\n"), terminalState)
 		nextPrompt := terminalJSONContinuePrompt(terminalState)
 		if warn {
-			nextPrompt += "\n\nNo progress: you have repeated the same command batch and received the same result three times. Do not repeat it again; change your approach or finish the task."
+			nextPrompt += "\n\n" + terminalStagnationPrompt
 			transcript.WriteString("## Note\nRepeated command batch and result detected; instructed the model to change approach.\n")
 			printStatus(cfg.args, "terminal_agent_stagnation_warning", map[string]any{"taskId": task.ID, "turn": turn})
 		}
@@ -4646,9 +4770,25 @@ var terminalVerifierInfrastructureFailureMarkers = []string{
 	"could not resolve host",
 }
 
+// pytest itself was never installed: a failed verifier bootstrap, not a failed
+// test. Only counted when no test session began. A missing uv/uvx alone stays a
+// scored failure.
+var terminalVerifierNeverStartedMarkers = []string{
+	"pytest: command not found",
+	"no module named pytest",
+}
+
 func terminalVerifierInfrastructureFailure(output string) bool {
 	lower := strings.ToLower(output)
 	for _, marker := range terminalVerifierInfrastructureFailureMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "test session starts") {
+		return false
+	}
+	for _, marker := range terminalVerifierNeverStartedMarkers {
 		if strings.Contains(lower, marker) {
 			return true
 		}
@@ -4783,14 +4923,10 @@ func callTerminalModelWithHeartbeatContext(ctx context.Context, cfg terminalConf
 	}
 }
 
-func callOpenAIChatMessages(baseURL, model string, messages []map[string]any, apiKey string, maxTokens int, temperature, topP float64, stop []string, nativeTools bool, timeout time.Duration) (content, reasoning string, usage terminalTokenUsage, err error) {
-	return callOpenAIChatMessagesContext(context.Background(), baseURL, model, messages, apiKey, maxTokens, temperature, topP, stop, nativeTools, timeout)
-}
-
-func callOpenAIChatMessagesContext(parent context.Context, baseURL, model string, messages []map[string]any, apiKey string, maxTokens int, temperature, topP float64, stop []string, nativeTools bool, timeout time.Duration) (content, reasoning string, usage terminalTokenUsage, err error) {
+func callOpenAIChatMessagesContext(parent context.Context, baseURL, model string, messages []map[string]any, apiKey string, maxTokens int, temperature, topP float64, stop []string, nativeTools bool, enableThinking *bool, timeout time.Duration) (content, reasoning string, usage terminalTokenUsage, err error) {
 	body := map[string]any{"model": model, "messages": messages, "temperature": temperature, "top_p": topP}
-	if terminalDisablesTemplateThinking(model) {
-		body["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	if enableThinking != nil {
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": *enableThinking}
 	}
 	if nativeTools {
 		body["tools"] = terminalNativeTools()
@@ -5610,7 +5746,8 @@ func tokenUsageFromObject(obj map[string]any) terminalTokenUsage {
 	}
 	input := int64(firstNonZero(usageToken(obj, "prompt_tokens"), usageToken(obj, "input_tokens"), usageToken(obj, "inputTokens"), usageToken(obj, "input")))
 	output := int64(firstNonZero(usageToken(obj, "completion_tokens"), usageToken(obj, "output_tokens"), usageToken(obj, "outputTokens"), usageToken(obj, "output")))
-	cacheRead := int64(firstNonZero(usageToken(obj, "cache_read_tokens"), usageToken(obj, "cacheReadTokens"), usageToken(obj, "cacheRead")))
+	// OpenAI-compatible servers (vLLM, llama.cpp) report cache hits under prompt_tokens_details.
+	cacheRead := int64(firstNonZero(usageToken(obj, "cache_read_tokens"), usageToken(obj, "cacheReadTokens"), usageToken(obj, "cacheRead"), usageToken(asObject(obj["prompt_tokens_details"]), "cached_tokens")))
 	cacheWrite := int64(firstNonZero(usageToken(obj, "cache_write_tokens"), usageToken(obj, "cacheWriteTokens"), usageToken(obj, "cacheWrite")))
 	total := int64(firstNonZero(usageToken(obj, "total_tokens"), usageToken(obj, "totalTokens")))
 	if total == 0 {
@@ -5776,7 +5913,7 @@ func terminalCommandTimeoutSec(cfg terminalConfig) int {
 }
 
 func terminalObservationForModel(output string, exitCode int, timedOut bool) string {
-	shown := truncateString(output, terminalModelObservationLimit)
+	shown := truncateString(sanitizeTerminalOutputForModel(output), terminalModelObservationLimit)
 	if timedOut {
 		shown += "\n[timeout recovery hint: do not repeat the same long command. Use a smaller bounded command, inspect partial state, or choose a non-interactive alternative.]"
 	}
@@ -5798,6 +5935,14 @@ func trimTerminalMessagesForRetry(messages []map[string]any) []map[string]any {
 	return trimTerminalMessagesTo(messages, terminalMessageBudgetBytes/2, terminalRecentMessageKeep/2)
 }
 
+const terminalCompactionNotePrefix = "[Earlier terminal transcript compacted:"
+const terminalCompactionDigestBytes = 6_000
+
+// trimTerminalMessagesTo keeps the first two messages and the most recent
+// ones, and replaces everything between with a digest of what the agent did.
+// It cuts to half the budget, not just under it, so the next trim is many
+// turns away: between trims the prompt prefix stays byte-identical and the
+// server's prefix cache keeps working.
 func trimTerminalMessagesTo(messages []map[string]any, budget, keep int) []map[string]any {
 	if terminalMessagesBytes(messages) <= budget || len(messages) <= 3 {
 		return messages
@@ -5808,14 +5953,77 @@ func trimTerminalMessagesTo(messages []map[string]any, budget, keep int) []map[s
 	if keep > len(messages)-2 {
 		keep = len(messages) - 2
 	}
-	out := make([]map[string]any, 0, keep+3)
-	out = append(out, messages[0], messages[1])
-	omitted := len(messages) - 2 - keep
-	if omitted > 0 {
-		out = append(out, map[string]any{"role": "user", "content": fmt.Sprintf("[Earlier terminal transcript compacted: %d old messages omitted. Continue from the recent state below; rerun concise inspection commands if exact details are needed.]", omitted)})
+	start := len(messages) - keep
+	for used := terminalMessagesBytes(messages[start:]); start < len(messages)-2 && used > budget/2; start++ {
+		used -= terminalMessagesBytes(messages[start : start+1])
 	}
-	out = append(out, messages[len(messages)-keep:]...)
-	return out
+	// A tool result has to stay behind the assistant call that produced it.
+	for start < len(messages)-1 && messages[start]["role"] == "tool" {
+		start++
+	}
+	out := make([]map[string]any, 0, len(messages)-start+3)
+	out = append(out, messages[0], messages[1])
+	if start > 2 {
+		out = append(out, terminalCompactionNote(messages[2:start]))
+	}
+	return append(out, messages[start:]...)
+}
+
+// terminalCompactionNote stands in for omitted messages: how many there were
+// and one line per omitted assistant turn, carried forward across trims.
+func terminalCompactionNote(omitted []map[string]any) map[string]any {
+	count := 0
+	var lines []string
+	for _, message := range omitted {
+		text := stringValue(message["content"])
+		if message["role"] == "user" && strings.HasPrefix(text, terminalCompactionNotePrefix) {
+			earlier := 0
+			_, _ = fmt.Sscanf(strings.TrimPrefix(text, terminalCompactionNotePrefix), "%d", &earlier)
+			count += earlier
+			for _, line := range strings.Split(text, "\n") {
+				if strings.HasPrefix(line, "- ") {
+					lines = append(lines, line)
+				}
+			}
+			continue
+		}
+		count++
+		if message["role"] != "assistant" {
+			continue
+		}
+		if line := terminalAssistantDigestLine(message); line != "" {
+			lines = append(lines, "- "+line)
+		}
+	}
+	note := fmt.Sprintf("%s %d old messages omitted. Continue from the recent state below; rerun concise inspection commands if exact details are needed.]", terminalCompactionNotePrefix, count)
+	if len(lines) == 0 {
+		return map[string]any{"role": "user", "content": note}
+	}
+	first, size := len(lines), 0
+	for first > 0 && size+len(lines[first-1])+1 <= terminalCompactionDigestBytes {
+		first--
+		size += len(lines[first]) + 1
+	}
+	note += "\nWhat you did in the omitted turns, oldest first:"
+	if first > 0 {
+		note += "\n- (earlier steps not listed)"
+	}
+	return map[string]any{"role": "user", "content": note + "\n" + strings.Join(lines[first:], "\n")}
+}
+
+// terminalAssistantDigestLine is one line describing an assistant turn: its
+// stated analysis in the JSON protocol, otherwise its command or text.
+func terminalAssistantDigestLine(message map[string]any) string {
+	text := stringValue(message["content"])
+	if response, ok := parseTerminalJSONResponse(text); ok {
+		text = firstNonEmpty(response.Analysis, response.Plan, text)
+	}
+	if strings.TrimSpace(text) == "" && message["tool_calls"] != nil {
+		if data, err := json.Marshal(message["tool_calls"]); err == nil {
+			text = string(data)
+		}
+	}
+	return terminalSingleLine(text, 200)
 }
 
 func terminalMessagesBytes(messages []map[string]any) int {
@@ -5861,8 +6069,20 @@ func terminalModelMaxTokens(cfg terminalConfig, retry bool) int {
 	return defaultTerminalModelMaxTokens
 }
 
-func terminalDisablesTemplateThinking(model string) bool {
+// terminalControlsTemplateThinking reports whether the built-in harness sets
+// the chat template's enable_thinking switch for this model.
+func terminalControlsTemplateThinking(model string) bool {
 	return strings.Contains(strings.ToLower(model), "qwen")
+}
+
+// terminalRequestThinking is the enable_thinking value the built-in harness
+// sends, or nil for models whose template it leaves alone.
+func terminalRequestThinking(cfg terminalConfig, model string) *bool {
+	if !terminalControlsTemplateThinking(model) {
+		return nil
+	}
+	enabled := cfg.thinkingLevel != "" && cfg.thinkingLevel != "off" && cfg.thinkingLevel != "not-provided" && cfg.thinkingLevel != "not-applicable"
+	return &enabled
 }
 
 func terminalModelCallFailure(taskID string, deadline time.Time, firstErr, retryErr error) cliError {

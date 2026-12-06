@@ -190,6 +190,11 @@ func startDetachedTerminalEval(args cliArgs) error {
 		_ = signalTerminalProcess(record, true)
 		return err
 	}
+	// A worker that rejects its inputs (a checkpoint mismatch, a missing bundle) exits within moments.
+	// Report that here rather than a "running" job that is already dead.
+	if failed, ok := detachedTerminalWorkerFailedEarly(root, record.StartedAt, 3*time.Second); ok {
+		return cliError{firstNonEmpty(failed.ErrorCode, "terminal_detach_failed"), firstNonEmpty(failed.Error, "The detached terminal worker exited immediately."), []string{"Read " + record.EventsPath + " and " + record.StderrPath + " for the worker's own error."}, map[string]any{"runDir": root, "pid": record.PID}}
+	}
 	quotedRoot := shellQuote(root)
 	fields := map[string]any{"pid": record.PID, "state": record.State, "runDir": root, "eventsPath": record.EventsPath, "stdoutPath": record.StdoutPath, "stderrPath": record.StderrPath, "statusCommand": "lmx eval terminal status " + quotedRoot + " --json", "logsCommand": "lmx eval terminal logs " + quotedRoot + " --follow", "cancelCommand": "lmx eval terminal cancel " + quotedRoot + " --json"}
 	if hasFlag(args, "json-status") {
@@ -203,6 +208,31 @@ func startDetachedTerminalEval(args cliArgs) error {
 		printInfo(args, "terminal_eval_detached", fields)
 	}
 	return nil
+}
+
+// detachedTerminalWorkerFailedEarly watches a freshly launched worker until it
+// either fails or has opened its checkpoint, which only happens once its
+// inputs were accepted. A worker still starting when the wait ends counts as running.
+func detachedTerminalWorkerFailedEarly(root, startedAt string, wait time.Duration) (terminalProcessRecord, bool) {
+	started, _ := time.Parse(time.RFC3339, startedAt)
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		record, err := loadTerminalProcessRecord(root)
+		if err != nil {
+			continue
+		}
+		switch record.State {
+		case "failed":
+			return record, true
+		case "succeeded", "cancelled":
+			return record, false
+		}
+		if checkpoint, err := loadTerminalLiveCheckpointFile(root); err == nil && checkpoint.State == "running" {
+			if updated, err := time.Parse(time.RFC3339, checkpoint.UpdatedAt); err == nil && !updated.Before(started) {
+				return record, false
+			}
+		}
+	}
+	return terminalProcessRecord{}, false
 }
 
 func awaitDetachedTerminalProcessRecord(args cliArgs) error {
@@ -388,7 +418,8 @@ func terminalStatusSnapshot(root string) (map[string]any, error) {
 			}
 		}
 	}
-	snapshot := map[string]any{"runDir": root, "state": state, "processRunning": alive, "tasksScored": scored, "tasksPassed": passed, "tasksUnscored": unscored, "eventsPath": terminalEventsPath(root), "resultPath": filepath.Join(root, "result.json")}
+	// The task counters are always present, zero until the worker has opened its checkpoint.
+	snapshot := map[string]any{"runDir": root, "state": state, "processRunning": alive, "tasksTotal": 0, "tasksPersisted": 0, "tasksScored": scored, "tasksPassed": passed, "tasksUnscored": unscored, "activeTasks": []terminalLiveActiveTask{}, "eventsPath": terminalEventsPath(root), "resultPath": filepath.Join(root, "result.json")}
 	lastActivityAt := terminalLastCanonicalEventTime(root)
 	if lastActivityAt == "" && checkpointErr == nil {
 		lastActivityAt = checkpoint.UpdatedAt
