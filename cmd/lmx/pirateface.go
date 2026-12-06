@@ -9,13 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/anacrolix/torrent"
-	"github.com/anacrolix/torrent/storage"
 )
 
 // Pirate Face (pirateface.co) lists Hugging Face models as BitTorrent swarms. With
@@ -25,12 +24,10 @@ import (
 
 const defaultPirateFaceURL = "https://pirateface.co"
 
-// Variables so tests can shorten them.
+// Variables tests can override.
 var (
-	// How long to wait for the torrent's metadata from peers.
-	pirateFaceInfoTimeout = 60 * time.Second
-	// A swarm that delivers no bytes for this long is abandoned for Hugging Face.
 	pirateFaceStallTimeout = 30 * time.Second
+	pirateFaceCommand      = "pf"
 )
 
 type pirateFaceListing struct {
@@ -199,128 +196,84 @@ func pirateFaceWanted(root string, listing *pirateFaceListing, source modelPullS
 	return false
 }
 
-// runPirateFaceSwarm downloads the wanted sources from the torrent. It returns the
-// files it completed; anything else falls back to Hugging Face. It returns an error
-// only when interrupted, keeping progress for a rerun.
+// runPirateFaceSwarm downloads the wanted sources with the pf CLI. Files it does not
+// deliver fall back to Hugging Face; a missing CLI or interruption returns an error.
 func runPirateFaceSwarm(d *modelDownloader, root string, listing *pirateFaceListing, sources []modelPullSource) (*pirateFaceSwarm, error) {
 	if listing == nil {
 		return nil, nil
 	}
-	wanted := map[string]modelPullSource{}
+	var wanted []modelPullSource
 	for _, source := range sources {
 		if pirateFaceWanted(root, listing, source) {
-			wanted[source.File] = source
+			wanted = append(wanted, source)
 		}
 	}
 	if len(wanted) == 0 {
 		return nil, nil
 	}
-	swarm := &pirateFaceSwarm{dir: filepath.Join(root, "torrents", listing.Infohash), files: map[string]string{}}
-	if err := os.MkdirAll(swarm.dir, 0o755); err != nil {
-		return nil, err
-	}
 	options, err := parseTorrentOptions(d.args)
 	if err != nil {
 		return nil, err
 	}
-	completion, err := pieceCompletionFor(swarm.dir)
-	if err != nil {
-		return nil, err
+	swarm := &pirateFaceSwarm{dir: filepath.Join(root, "torrents", listing.Infohash), files: map[string]string{}}
+	meta := torrentMetaPath(root, listing.Infohash)
+	for _, dir := range []string{swarm.dir, filepath.Dir(meta)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
 	}
-	client, err := newTorrentClient(swarm.dir, options, options.Upload || options.seedAfterDownload())
-	if err != nil {
-		completion.Close()
-		return nil, err
+	// cache the .torrent so model seed works without a peer online
+	args := []string{"download", listing.RepoID, "--local-dir", swarm.dir, "--save-torrent", meta}
+	if listing.Revision != "" {
+		args = append(args, "--revision", listing.Revision)
 	}
-	defer func() {
-		client.Close()
-		<-client.Closed()
-		completion.Close()
-	}()
-	spec, err := torrentSpecFor(root, listing.Infohash, listing.Magnet)
-	if err != nil {
-		return nil, err
+	for _, source := range wanted {
+		args = append(args, "--file", source.File)
 	}
-	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: swarm.dir, PieceCompletion: completion})
-	t, _, err := client.AddTorrentSpec(spec)
-	if err != nil {
-		return nil, fmt.Errorf("Pirate Face magnet: %w", err)
+	if !options.Upload {
+		args = append(args, "--no-upload")
 	}
-	addMagnetPeers(t, listing.Magnet)
-	printStatus(d.args, "pirateface_swarm_start", map[string]any{"files": len(wanted), "seeders": listing.Seeders})
-	select {
-	case <-t.GotInfo():
-		saveTorrentMeta(root, t)
-	case <-d.ctx.Done():
-		return nil, d.ctx.Err()
-	case <-time.After(pirateFaceInfoTimeout):
-		printStatus(d.args, "pirateface_swarm_unavailable", map[string]any{"reason": "no peer sent the torrent metadata", "fallback": "huggingface"})
+	if options.NoDHT {
+		args = append(args, "--no-dht")
+	}
+	for _, limit := range []struct {
+		flag string
+		rate int64
+	}{{"--max-upload-rate", options.UploadLimit}, {"--max-download-rate", options.DownloadLimit}} {
+		if limit.rate > 0 {
+			args = append(args, limit.flag, strconv.FormatFloat(float64(limit.rate)/1e6, 'f', -1, 64))
+		}
+	}
+	cmd := exec.CommandContext(d.ctx, pirateFaceCommand, args...)
+	cmd.Env = append(os.Environ(), "PF_STALL_TIMEOUT="+fmt.Sprint(pirateFaceStallTimeout.Seconds()))
+	if options.ListenPort > 0 {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("PF_LISTEN=0.0.0.0:%d,[::]:%d", options.ListenPort, options.ListenPort))
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	printStatus(d.args, "pirateface_swarm_start", map[string]any{"files": len(wanted), "seeders": listing.Seeders, "engine": "pf"})
+	if err := cmd.Run(); err != nil {
+		if d.ctx.Err() != nil {
+			return nil, d.ctx.Err()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, errors.New("--source pirateface needs the pf CLI on PATH (install pirateface 0.2.44 or newer)")
+		}
+		reason := strings.TrimSpace(stderr.String())
+		if i := strings.LastIndexByte(reason, '\n'); i >= 0 {
+			reason = strings.TrimSpace(reason[i+1:])
+		}
+		printStatus(d.args, "pirateface_swarm_unavailable", map[string]any{"reason": reason, "fallback": "huggingface"})
 		return swarm, nil
 	}
-
-	type entry struct {
-		file   *torrent.File
-		source modelPullSource
-	}
-	var entries []entry
-	var planned int64
-	for _, file := range t.Files() {
-		source, ok := wanted[file.DisplayPath()]
-		if !ok || file.Length() != source.Size {
-			continue
-		}
-		file.Download()
-		entries = append(entries, entry{file, source})
-		planned += source.Size
-	}
-	d.planned.Add(planned)
-	completed := func() (done int64, finished int) {
-		for _, e := range entries {
-			n := e.file.BytesCompleted()
-			done += n
-			if n == e.file.Length() {
-				finished++
-			}
-		}
-		return done, finished
-	}
-	reported, _ := completed()
-	d.received.Add(reported)
-	lastProgress := time.Now()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		done, finished := completed()
-		if done > reported {
-			d.received.Add(done - reported)
-			reported = done
-			lastProgress = time.Now()
-		}
-		if finished == len(entries) {
-			break
-		}
-		if time.Since(lastProgress) > pirateFaceStallTimeout {
-			printStatus(d.args, "pirateface_swarm_stalled", map[string]any{"filesDone": finished, "files": len(entries), "fallback": "huggingface"})
-			break
-		}
-		select {
-		case <-d.ctx.Done():
-			return nil, d.ctx.Err()
-		case <-ticker.C:
+	for _, source := range wanted {
+		path := filepath.Join(swarm.dir, filepath.FromSlash(source.File))
+		if info, err := os.Stat(path); err == nil && info.Size() == source.Size {
+			swarm.files[source.File] = path
+			d.received.Add(info.Size())
 		}
 	}
-	var fromSwarm int
-	for _, e := range entries {
-		path := filepath.Join(swarm.dir, filepath.FromSlash(e.file.Path()))
-		if e.file.BytesCompleted() == e.file.Length() {
-			swarm.files[e.source.File] = path
-			fromSwarm++
-		} else {
-			// Hugging Face supplies the rest; don't keep a second partial copy on disk.
-			d.planned.Add(-(e.file.Length() - e.file.BytesCompleted()))
-		}
-	}
-	printStatus(d.args, "pirateface_swarm_done", map[string]any{"filesFromSwarm": fromSwarm, "filesFromHuggingFace": len(wanted) - fromSwarm})
+	printStatus(d.args, "pirateface_swarm_done", map[string]any{"filesFromSwarm": len(swarm.files), "filesFromHuggingFace": len(wanted) - len(swarm.files)})
 	return swarm, nil
 }
 

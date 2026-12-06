@@ -41,7 +41,7 @@ func TestModelSeedServesSnapshotFromStoreUntilRatio(t *testing.T) {
 		"config.json":       `{"model_type":"test"}`,
 		"model.safetensors": strings.Repeat("weights!", 9000),
 	}
-	magnet, infohash, original := seedPirateFaceTorrent(t, upstream)
+	magnet, infohash := pirateFaceTestCLI(t, upstream)
 	var listed []map[string]string
 	for name, data := range upstream {
 		listed = append(listed, map[string]string{"path": name, "sha256": modelPullTestSource(data).ExpectedHash})
@@ -58,8 +58,10 @@ func TestModelSeedServesSnapshotFromStoreUntilRatio(t *testing.T) {
 	for _, file := range snapshot.Files {
 		before[file.File] = fileDigest(t, file.Artifact.Path)
 	}
-	// Only lmx has the files now; the metadata comes from lmx's cache, not from a peer.
-	original.Close()
+	// Only lmx has the files; the metadata comes from the .torrent pf saved.
+	if spec, err := torrentSpecFor(root, infohash, magnet); err != nil || len(spec.InfoBytes) == 0 {
+		t.Fatalf("cached torrent metadata missing: err=%v", err)
+	}
 
 	port := freeTCPPort(t)
 	seedArgs := pirateFaceTestArgs(t, hf, pf, root)

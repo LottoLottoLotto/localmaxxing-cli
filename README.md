@@ -254,11 +254,12 @@ lmx model snapshot Qwen/Qwen3-0.6B --source pirateface --yes
 ```
 
 lmx looks the repository up on Pirate Face, downloads its pinned revision unless
-`--revision` is given, and fetches the selected files from peers with a built-in
-torrent client. Every file is then checked against Hugging Face's own hash (LFS
-SHA256 or Git blob hash), exactly like a Hugging Face download; a file that fails,
-is missing from the torrent, or is not delivered because the swarm stalls for
-30 seconds comes from Hugging Face. Unlisted models download from Hugging Face.
+`--revision` is given, and fetches the selected files from peers through the `pf`
+CLI (`pirateface` 0.2.44 or newer on `PATH`). Every file is then checked against
+Hugging Face's own hash (LFS SHA256 or Git blob hash), exactly like a Hugging Face
+download; a file that fails, is missing from the torrent, or is not delivered
+because the swarm stalls for 30 seconds comes from Hugging Face. Unlisted models
+download from Hugging Face.
 lmx uploads nothing unless asked: by default it only downloads (peers can still
 see your IP address, as with any torrent client), stops when the command ends, and
 never asks your router to open ports. Swarm progress lives in
