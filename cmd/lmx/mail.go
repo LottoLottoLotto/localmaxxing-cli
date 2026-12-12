@@ -1,0 +1,128 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// mailLimits are an agent mail account's limits; SendsPerMonth 0 means no monthly cap.
+type mailLimits struct {
+	MaxAgents     int `json:"maxAgents"`
+	SendsPerDay   int `json:"sendsPerDay"`
+	SendsPerMonth int `json:"sendsPerMonth"`
+}
+
+// mailToken is the site's answer to POST /api/mail/token.
+type mailToken struct {
+	Domain  string     `json:"domain"`
+	API     string     `json:"api"`
+	Account string     `json:"account"`
+	Token   string     `json:"token"`
+	Limits  mailLimits `json:"limits"`
+}
+
+// mailAccount is the site's answer to GET /api/mail/account.
+type mailAccount struct {
+	Domain  string     `json:"domain"`
+	Account string     `json:"account"`
+	Limits  mailLimits `json:"limits"`
+	// Locked: an operator set the limits; they do not follow the plan.
+	Locked bool `json:"locked"`
+	Usage  struct {
+		SentLast24h   int `json:"sentLast24h"`
+		SentThisMonth int `json:"sentThisMonth"`
+	} `json:"usage"`
+	Agents []struct {
+		Name      string `json:"name"`
+		Address   string `json:"address"`
+		CreatedAt string `json:"createdAt"`
+	} `json:"agents"`
+	Suspended       bool   `json:"suspended"`
+	SuspendedReason string `json:"suspendedReason"`
+}
+
+// handleMail sets up agent mail (mailmaxxing) on LocalMaxxing: `token` issues an mmx account token,
+// `account` shows the account's limits, usage and agents. Mail itself goes through the mmx client.
+func handleMail(sub string, args cliArgs) error {
+	switch sub {
+	case "token":
+		return handleMailToken(args)
+	case "account":
+		return handleMailAccount(args)
+	}
+	return cliError{"unknown_subcommand", "Unknown mail subcommand: " + sub, []string{"Use lmx mail token or lmx mail account."}, map[string]any{"subcommand": sub}}
+}
+
+func describeMailLimits(l mailLimits) string {
+	month := fmt.Sprintf("%d per month", l.SendsPerMonth)
+	if l.SendsPerMonth == 0 {
+		month = "no monthly cap"
+	}
+	return fmt.Sprintf("%d agent(s), %d sends per 24 hours, %s", l.MaxAgents, l.SendsPerDay, month)
+}
+
+func handleMailToken(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx mail token creates an agent mail token for your account and needs your API key.")
+	}
+	parsed, err := fetchJSON("POST", apiURL(args)+"/api/mail/token", key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var issued mailToken
+	if err := json.Unmarshal(raw, &issued); err != nil || issued.Token == "" || issued.Domain == "" {
+		return fmt.Errorf("unexpected answer from %s/api/mail/token", apiURL(args))
+	}
+	fmt.Printf("Mail token for %s (account %s). It is shown once; LocalMaxxing does not keep it:\n\n  %s\n\n", issued.Domain, issued.Account, issued.Token)
+	fmt.Printf("Limits: %s\n\n", describeMailLimits(issued.Limits))
+	fmt.Println("Next, with mmx (go install github.com/LottoLottoLotto/mailmaxxing/cmd/mmx@latest):")
+	fmt.Printf("  mmx login %s --token %s\n", issued.Domain, issued.Token)
+	fmt.Printf("  mmx init NAME@%s\n", issued.Domain)
+	return nil
+}
+
+func handleMailAccount(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx mail account shows your agent mail limits and usage and needs your API key.")
+	}
+	parsed, err := fetchJSON("GET", apiURL(args)+"/api/mail/account", key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var account mailAccount
+	if err := json.Unmarshal(raw, &account); err != nil || account.Account == "" {
+		return fmt.Errorf("unexpected answer from %s/api/mail/account", apiURL(args))
+	}
+	fmt.Printf("Mail account %s on %s\n", account.Account, account.Domain)
+	if account.Suspended {
+		fmt.Printf("SUSPENDED: %s\n", firstNonEmpty(account.SuspendedReason, "no reason given"))
+	}
+	fmt.Printf("Limits: %s\n", describeMailLimits(account.Limits))
+	if account.Locked {
+		fmt.Println("(set by an operator; they do not follow your plan)")
+	}
+	fmt.Printf("Sent: %d in the last 24 hours, %d this month\n", account.Usage.SentLast24h, account.Usage.SentThisMonth)
+	if len(account.Agents) == 0 {
+		fmt.Printf("No agents yet: mmx init NAME@%s\n", account.Domain)
+		return nil
+	}
+	addresses := make([]string, len(account.Agents))
+	for i, agent := range account.Agents {
+		addresses[i] = agent.Address
+	}
+	fmt.Printf("Agents: %s\n", strings.Join(addresses, ", "))
+	return nil
+}

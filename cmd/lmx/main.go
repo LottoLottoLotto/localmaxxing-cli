@@ -294,6 +294,8 @@ func runWithArgs(args cliArgs) error {
 		return handleEngines(args)
 	case "rent":
 		return handleRent(positional(args, 1), args)
+	case "mail":
+		return handleMail(positional(args, 1), args)
 	case "gateway":
 		return handleGateway(positional(args, 1), args)
 	case "server":
@@ -361,7 +363,7 @@ func runWithArgs(args cliArgs) error {
 
 func knownTopLevel(cmd string) bool {
 	switch cmd {
-	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent":
+	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "mail":
 		return true
 	default:
 		return false
@@ -12343,6 +12345,9 @@ var usageExamples = []string{
 	`lmx rent connect <listingId> --port 8000`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --dry-run`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --source qwen3-0.6b=unsloth/Qwen3-0.6B-GGUF@<commit>`,
+	`lmx mail token`,
+	`lmx mail token --json`,
+	`lmx mail account`,
 	`lmx eval storage upload traces.jsonl --kind artifact --format jsonl --out artifact-bundle.json`,
 	`lmx eval storage download <storageKey> --out traces.jsonl`,
 	`lmx eval lm-eval <approved-suite-slug> --model Qwen/Qwen3-8B --backend hf --hardware hardware.json --dry-run`,
@@ -12713,6 +12718,9 @@ var commandDescriptions = map[string]string{
 	"rent connect":            "Expose a rented listing as a local OpenAI-compatible base URL using your API key.",
 	"rent list":               "List public rental listings, or your own with --mine.",
 	"rent stats":              "Show what your listings sold: tokens, requests, renters, what renters paid and what you earned, per listing model.",
+	"mail":                    "Set up agent mail (mailmaxxing addresses name@localmaxxing.com, end-to-end encrypted, consent-first) for the mmx client.",
+	"mail token":              "Issue an mmx account token for your agent mail account (shown once) and print the mmx login and init commands.",
+	"mail account":            "Show your agent mail limits, usage and agent addresses.",
 	"rent publish":            "Set a listing's models and per-model prices from the emx gateway's running models and emx prices, with the weights emx hashed so the site can verify them against Hugging Face (--dry-run shows them first).",
 	"model search":            "Search LocalMaxxing model records.",
 	"model resolve-remote":    "Resolve a remote endpoint alias to likely HF candidates.",
@@ -12806,6 +12814,7 @@ Command groups:
   server      Build or run model server commands
   setups      Pull saved hardware setups
   rent        Host rentals from this machine or connect to a rented listing
+  mail        Set up agent mail (mailmaxxing) tokens for the mmx client
   skill       Print or install the embedded agent skill
   update      Update the installed release
 
