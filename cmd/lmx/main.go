@@ -1227,7 +1227,7 @@ func handleProfile(action, name string, args cliArgs) error {
 		profileOpts := map[string]any{}
 		for _, key := range []string{
 			"mode", "api-url", "base-url", "model", "hf-id", "served-model", "model-name", "quantization", "hardware",
-			"model-path", "command", "max-tokens", "prompt-tokens", "kv-cache-tokens", "prefill-tokens", "output-tokens", "engine", "backend",
+			"model-path", "command", "max-tokens", "prompt-tokens", "kv-cache-tokens", "prefill-tokens", "output-tokens", "engine", "custom-engine-name", "backend",
 			"bench-kind", "benchmark-output", "benchmark-bin", "server-bin", "python-bin", "host", "port", "input-len",
 			"output-len", "num-prompts", "request-rate", "max-concurrency", "num-parallel", "max-running-seqs",
 			"max-running-requests", "max-num-seqs", "tensor-parallel", "context-length", "gpu-layers", "depth",
@@ -1750,6 +1750,7 @@ func detectInferenceEngines(args cliArgs) []detectedEngine {
 		detectLlamaCPP(args),
 		detectSGLang(args),
 		detectOllama(args),
+		detectLocalAI(args),
 	}
 	installed := []detectedEngine{}
 	for _, engine := range engines {
@@ -1819,6 +1820,20 @@ func detectOllama(args cliArgs) detectedEngine {
 	if engine.Installed {
 		engine.ServerCommand = localServerCommand("ollama", args)
 		engine.Notes = append(engine.Notes, "Ollama is detected for serving; benchmark with --mode remote --base-url http://localhost:11434.")
+	}
+	return engine
+}
+
+// LocalAI (localai.io) installs a single `local-ai` binary; its OpenAI-compatible API listens on :8080.
+func detectLocalAI(args cliArgs) detectedEngine {
+	binaries := map[string]string{}
+	if path, ok := lookupExecutable("local-ai"); ok {
+		binaries["local-ai"] = path
+	}
+	engine := detectedEngine{Name: "localai", Installed: len(binaries) > 0, Binaries: binaries}
+	if engine.Installed {
+		engine.ServerCommand = localServerCommand("localai", args)
+		engine.Notes = append(engine.Notes, "LocalAI is detected for serving; benchmark with --mode remote --engine localai --base-url http://localhost:8080.")
 	}
 	return engine
 }
@@ -1896,6 +1911,13 @@ func localServerCommand(engineName string, args cliArgs) string {
 		return strings.Join(cmd, " ")
 	case "ollama":
 		return strings.Join([]string{shellQuote(firstNonEmpty(opt(args, "server-bin"), "ollama")), "serve"}, " ")
+	case "localai":
+		cmd := []string{shellQuote(firstNonEmpty(opt(args, "server-bin"), "local-ai")), "run"}
+		if port := opt(args, "port"); port != "" {
+			appendShellArg(&cmd, "--address", firstNonEmpty(opt(args, "host"), "127.0.0.1")+":"+port)
+		}
+		appendExtraArgs(&cmd, opt(args, "extra-server-args"))
+		return strings.Join(cmd, " ")
 	default:
 		return ""
 	}
@@ -2841,6 +2863,16 @@ func handleBenchmark(action, target string, args cliArgs) error {
 		}
 	}
 	payload := asObject(value)
+	if payload != nil {
+		engine, customName, err := submissionEngine(stringValue(payload["engineName"]), stringValue(payload["customEngineName"]), args)
+		if err != nil {
+			return err
+		}
+		if engine != "" {
+			payload["engineName"] = engine
+		}
+		setCustomEngineName(payload, customName)
+	}
 	if err := validateBenchmarkSubmitPayload(payload); err != nil {
 		return err
 	}
@@ -2962,8 +2994,11 @@ func benchmarkSubmissionPatch(args cliArgs) (map[string]any, error) {
 		}
 		patch["hardware"] = normalizeHardwareForSubmit(asObject(loaded))
 	}
+	if err := applyCustomEnginePatch(patch, args); err != nil {
+		return nil, err
+	}
 	if len(patch) == 0 {
-		return nil, cliError{"missing_edit", "No remote edit was provided.", []string{"Use --set field=value, --set-json '{...}', --patch patch.json, or --hardware hardware.json."}, nil}
+		return nil, cliError{"missing_edit", "No remote edit was provided.", []string{"Use --set field=value, --set-json '{...}', --patch patch.json, --hardware hardware.json, or --custom-engine-name <name>."}, nil}
 	}
 	return patch, nil
 }
@@ -3810,6 +3845,7 @@ func metricBetter(value, baseline float64, metric string) bool {
 
 type benchmarkPayload struct {
 	EngineName       string
+	CustomEngineName string
 	HFID             string
 	ModelRevision    string
 	EngineVersion    string
@@ -3833,6 +3869,9 @@ func (payload benchmarkPayload) ToMap() map[string]any {
 		"quantization":    payload.Quantization,
 		"benchmarkMode":   payload.BenchmarkMode,
 		"detectedEngines": payload.DetectedEngines,
+	}
+	if payload.CustomEngineName != "" {
+		out["customEngineName"] = payload.CustomEngineName
 	}
 	if payload.EngineVersion != "" {
 		out["engineVersion"] = payload.EngineVersion
@@ -3906,6 +3945,23 @@ func strataEngineVersion(baseURL, apiKey string) string {
 	return ""
 }
 
+// localAIEngineVersion reads the version a LocalAI server reports at GET /version
+// ({"version": "v5.0.1"}, core/http/routes/localai.go); empty when it is unavailable.
+func localAIEngineVersion(baseURL, apiKey string) string {
+	if baseURL == "" {
+		return ""
+	}
+	value, err := fetchEndpointJSON(openAIBaseURL(baseURL)+"/version", apiKey)
+	if err != nil {
+		return ""
+	}
+	version := strings.TrimSpace(stringValue(asObject(value)["version"]))
+	if len(version) > 512 {
+		return ""
+	}
+	return version
+}
+
 func canonicalEngineRepository(engineName string) string {
 	switch normalizeEngineName(engineName) {
 	case "freetoken":
@@ -3914,6 +3970,8 @@ func canonicalEngineRepository(engineName string) string {
 		return "https://github.com/Neroued/ninfer"
 	case "strata":
 		return "https://github.com/Niko1221/Strata"
+	case "localai":
+		return "https://github.com/mudler/LocalAI"
 	default:
 		return ""
 	}
@@ -4243,8 +4301,21 @@ func editBenchmarkRun(path string, args cliArgs) error {
 			}
 		}
 	}
+	if opt(args, "custom-engine-name") != "" {
+		changed = true
+	}
 	if !changed {
-		return cliError{"missing_edit", "No edit was provided.", []string{"Use --set field=value, --set-json '{...}', --patch patch.json, or --unset field1,field2."}, nil}
+		return cliError{"missing_edit", "No edit was provided.", []string{"Use --set field=value, --set-json '{...}', --patch patch.json, --unset field1,field2, or --custom-engine-name <name>."}, nil}
+	}
+	if _, hasEngine := payload["engineName"]; hasEngine || opt(args, "custom-engine-name") != "" || payload["customEngineName"] != nil {
+		engine, customName, err := submissionEngine(stringValue(payload["engineName"]), stringValue(payload["customEngineName"]), args)
+		if err != nil {
+			return err
+		}
+		if engine != "" {
+			payload["engineName"] = engine
+		}
+		setCustomEngineName(payload, customName)
 	}
 	payload["agentFeedback"] = benchmarkAgentFeedback(payload, path, args, hasFlag(args, "dry-run"), hasFlag(args, "submit"))
 	if err := writeJSON(path, value); err != nil {
@@ -4365,11 +4436,12 @@ func rerunBenchmarkRun(path string, args cliArgs) error {
 func benchmarkArgsFromPayload(payload map[string]any, overrides cliArgs) cliArgs {
 	args := cliArgs{opts: map[string]string{}, flags: map[string]bool{}, jsonPrinted: overrides.jsonPrinted, jsonFallback: overrides.jsonFallback}
 	for key, value := range map[string]any{
-		"mode":           payload["benchmarkMode"],
-		"hf-id":          payload["hfId"],
-		"model-revision": payload["modelRevision"],
-		"quantization":   payload["quantization"],
-		"hardware":       overrides.opts["hardware"],
+		"mode":               payload["benchmarkMode"],
+		"hf-id":              payload["hfId"],
+		"model-revision":     payload["modelRevision"],
+		"custom-engine-name": payload["customEngineName"],
+		"quantization":       payload["quantization"],
+		"hardware":           overrides.opts["hardware"],
 	} {
 		if text := stringValue(value); text != "" {
 			args.opts[key] = text
@@ -4528,6 +4600,10 @@ func handleKVCache(action, target string, args cliArgs) error {
 		}
 		engineName = resolved
 	}
+	engineName, customEngineName, err := submissionEngine(engineName, "", args)
+	if err != nil {
+		return err
+	}
 	quantization := opt(args, "quantization")
 
 	var hardware any
@@ -4594,6 +4670,7 @@ func handleKVCache(action, target string, args cliArgs) error {
 		if commandSnippet := stringValue(point["commandSnippet"]); commandSnippet != "" {
 			runPayload["engineFlags"] = map[string]any{"mode": mode, "commandSnippet": commandSnippet}
 		}
+		setCustomEngineName(runPayload, customEngineName)
 		for _, key := range []string{"methodology", "warnings", "cacheReuse", "usagePromptTokens", "tokSPrefillSource", "modelResolution", "quantizationResolution"} {
 			if value, ok := point[key]; ok {
 				runPayload[key] = value
@@ -5182,6 +5259,10 @@ func benchmarkPayloadFromFlags(engine string, args cliArgs) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
+	engineName, customEngineName, err := submissionEngine(engineName, "", args)
+	if err != nil {
+		return nil, err
+	}
 	mode := benchmarkMode(args)
 	backend := opt(args, "backend")
 	if backend == "" && mode != "remote" {
@@ -5268,12 +5349,18 @@ func benchmarkPayloadFromFlags(engine string, args cliArgs) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	if engineVersion == "" && engineName == "strata" && mode == "remote" && !hasFlag(args, "dry-run") {
-		engineVersion = strataEngineVersion(opt(args, "base-url"), modelAPIKey(args))
+	if engineVersion == "" && mode == "remote" && !hasFlag(args, "dry-run") {
+		switch engineName {
+		case "strata":
+			engineVersion = strataEngineVersion(opt(args, "base-url"), modelAPIKey(args))
+		case "localai":
+			engineVersion = localAIEngineVersion(opt(args, "base-url"), modelAPIKey(args))
+		}
 	}
 
 	builder := benchmarkPayload{
 		EngineName:       engineName,
+		CustomEngineName: customEngineName,
 		HFID:             model,
 		ModelRevision:    firstNonEmpty(opt(args, "model-revision"), "main"),
 		EngineVersion:    engineVersion,
@@ -5447,7 +5534,7 @@ func toBenchmarkSubmit(payload map[string]any) map[string]any {
 	}
 
 	for _, key := range []string{
-		"hfId", "modelRevision", "engineName", "engineVersion",
+		"hfId", "modelRevision", "engineName", "customEngineName", "engineVersion",
 		"engineRepository", "engineBuild", "engineCommit",
 		"quantization", "backend", "promptTokens", "outputTokens",
 		"contextLength", "batchSize",
@@ -8030,6 +8117,8 @@ func normalizeEngineName(value string) string {
 		return "strata"
 	case "e", "actual", "actual-e", "actual e", "actual-computer", "actual computer":
 		return "e"
+	case "localai", "local-ai", "local ai", "local.ai", "localai.io":
+		return "localai"
 	case "":
 		return ""
 	default:
@@ -12270,6 +12359,7 @@ var usageExamples = []string{
 	`lmx server dry-run vllm --hf-id Qwen/Qwen3-8B --quantization fp16`,
 	`lmx server dry-run llama.cpp --model-path model.gguf`,
 	`lmx speed-test run vllm --mode remote --base-url http://server:8000 --hf-id Qwen/Qwen3-8B --quantization fp16 --dry-run`,
+	`lmx speed-test run custom --mode remote --base-url http://server:8000 --hf-id Qwen/Qwen3-8B --quantization fp16 --custom-engine-name MyEngine --dry-run`,
 	`lmx speed-test run vllm --mode remote --base-url http://server:8000 --hf-id Qwen/Qwen3-8B --quantization fp16 --canonical-prompt reasoning-v1`,
 	`lmx speed-test run vllm --mode local --hf-id Qwen/Qwen3-8B --quantization fp16 --bench-kind throughput --benchmark-output vllm.json --dry-run`,
 	`lmx speed-test run llama.cpp --mode local --hf-id Qwen/Qwen3-8B --quantization Q4_K_M --command "llama-bench -m model.gguf" --dry-run`,
@@ -12292,6 +12382,7 @@ var usageExamples = []string{
 	`lmx speed-test matrix run --base-url http://127.0.0.1:8000 --hf-id Qwen/Qwen3-8B --concurrency 1,4,8 --contexts 0,16384 --prefill-contexts 8k`,
 	`lmx speed-test matrix run --model-path ~/models/Qwen3-0.6B --hf-id Qwen/Qwen3-0.6B --concurrency 1,4,16 --contexts 0,4k,16k,32k --dry-run`,
 	`lmx speed-test matrix import benchmark_results.json --hf-id Qwen/Qwen3-8B --quantization FP8 --hardware hardware.json --engine-version 0.11.0`,
+	`lmx speed-test matrix import benchmark_results.json --hf-id Qwen/Qwen3-8B --quantization FP8 --hardware hardware.json --engine-name custom --custom-engine-name MyEngine`,
 	`lmx speed-test matrix dry-run inference-matrices/Qwen-Qwen3-8B/matrix.json --api-key bhk_...`,
 	`lmx speed-test matrix submit inference-matrices/Qwen-Qwen3-8B/matrix.json --api-key bhk_...`,
 	`lmx speed-test matrix submissions list --api-key bhk_...`,
@@ -12403,6 +12494,8 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --hf-id <hfId>           Canonical HuggingFace model ID for deferred terminal submit
   --backend <name>         Accelerator backend (cuda, rocm, tt-metal): picks the hardware lmx detects for a local endpoint; lm-eval backend for eval lm-eval
   --engine-name <name>     speed-test matrix run/import: the engine, when llm-inference-bench could not identify it (report engine "openai_proxy"), e.g. custom
+  --custom-engine-name <name>
+                           Name an engine outside LocalMaxxing's list; only with engine custom (speed-test run/submit/dry-run, runs edit/rerun, submissions edit, kvcache run, matrix run/import/dry-run/submit/submissions edit). Unlisted engines are submitted as custom; names are reviewed before they show on leaderboards
   --engine-version <value> Engine release/version used for the speed test
   --engine-repository <url>
                            Source repository used for the speed test; defaults for FreeToken, NInfer and Strata

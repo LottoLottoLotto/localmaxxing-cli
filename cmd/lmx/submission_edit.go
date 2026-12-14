@@ -68,7 +68,7 @@ func submissionEditField(field string) (known, engineField bool) {
 	case "ttftMs", "tokSOut", "tokSPrefill", "tokSTotal", "peakVramGb",
 		"gpuPowerWatts", "hardwareCost", "promptTokens", "outputTokens",
 		"contextLength", "batchSize", "prefillTokens", "notes", "quantization",
-		"engineName", "engineVersion", "engineRepository", "engineBuild",
+		"engineName", "customEngineName", "engineVersion", "engineRepository", "engineBuild",
 		"engineCommit", "backend", "hardware":
 		return true, false
 	case "commandSnippet", "tensorParallel", "pipelineParallel", "gpuLayers",

@@ -41,6 +41,7 @@ Important remote flags:
 - `--engine-repository <url>`: source repository used for the run. FreeToken, NInfer and Strata default to their canonical GitHub repositories; override this for a fork or mirror. Remote Strata runs take `--engine-version` from the server's `/props` when it is omitted.
 - `--engine-build <value>`: build or artifact identifier used for the run.
 - `--engine-commit <hash>`: 7–64 character hexadecimal Git commit used for the run.
+- `--custom-engine-name <name>`: names an engine outside LocalMaxxing's list for a run with engine `custom` (sent as `customEngineName`; refused locally and by the server for any other engine). An unlisted engine name is submitted as `custom` with a hint to pass this flag. Names are reviewed before they show on leaderboards. Also accepted by `speed-test submit`/`dry-run` (overrides the saved name), `runs edit`, `submissions edit`, `kvcache run`, and `profile save`.
 
 Optional cost/power metadata for submissions:
 
@@ -225,6 +226,7 @@ lmx speed-test matrix run --model-path ~/models/Qwen3-0.6B --hf-id Qwen/Qwen3-0.
   --concurrency 1,4,16 --contexts 0,4k,16k,32k --dry-run
 lmx speed-test matrix submit inference-matrices/Qwen-Qwen3-8B/matrix-<time>.json
 lmx speed-test matrix import benchmark_results.json --hf-id Qwen/Qwen3-8B --quantization FP8 --hardware hardware.json --engine-version 0.11.0 --dry-run
+lmx speed-test matrix import benchmark_results.json --hf-id Qwen/Qwen3-8B --quantization FP8 --hardware hardware.json --engine-name custom --custom-engine-name MyEngine --dry-run
 ```
 
 - Always pass explicit `--concurrency`/`--contexts`; upstream defaults sweep to C=128 and 128K context and take a long time.
@@ -237,6 +239,7 @@ lmx speed-test matrix import benchmark_results.json --hf-id Qwen/Qwen3-8B --quan
 - `--dry-run` runs the site's full import (quota, duplicate, model lookup, database writes) and rolls it back, so a passing dry-run means `submit` is accepted. A duplicate report fails the dry-run with 409.
 - `--quantization` can be omitted for vLLM/SGLang: lmx uses the launch `--quantization`, then `config.json` `quantization_config`, then the launch `--dtype`, then the config dtype (local model dir, else Hugging Face). compressed-tensors and bitsandbytes need an explicit `--quantization`.
 - Implausible matrices (a decode cell above 10× the memory-bandwidth ceiling) are held for admin review and hidden until approved; dry-run/submit print the reason.
+- An `openai_proxy` report (engine not identified by the bench) needs `--engine-name`; for an engine outside LocalMaxxing's list use `--engine-name custom --custom-engine-name <name>` (an unlisted `--engine-name` is submitted as `custom` with a hint). `matrix dry-run`/`submit` accept `--custom-engine-name` to set or override the saved name, and `submissions edit <id> --custom-engine-name <name>` renames it on a `custom` upload. Names are reviewed before they show on leaderboards.
 - Fix uploaded metadata with `lmx speed-test matrix submissions edit <id> --set hfId=org/model` (add `--dry-run` to preview; `--hardware file.json` replaces hardware). Remove one with `submissions delete <id> --yes`; list yours with `submissions list`. Measurements cannot be edited.
 
 ## KV-cache / context sweeps

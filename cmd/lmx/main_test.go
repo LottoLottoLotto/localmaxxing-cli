@@ -840,6 +840,44 @@ func TestRemoteActualERunSubmitsEngineE(t *testing.T) {
 	}
 }
 
+// LocalAI (localai.io) is a listed engine: a remote run against its OpenAI-compatible API
+// is submitted as "localai" with LocalAI's repository, whatever spelling the user gives.
+func TestRemoteLocalAIRunSubmitsEngineLocalAI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"object":"list","data":[{"id":"qwen3-8b","object":"model"}]}`)
+		case "/version":
+			fmt.Fprint(w, `{"version":"v5.0.1"}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hi"}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	for _, engine := range []string{"localai", "LocalAI", "local-ai", "Local AI"} {
+		opts := map[string]string{"mode": "remote", "base-url": server.URL, "served-model": "qwen3-8b", "hf-id": "Qwen/Qwen3-8B", "quantization": "Q4_K_M", "hardware": writeBenchmarkHardwareForTest(t), "max-tokens": "4", "warmup": "0", "iterations": "1"}
+		payload, err := benchmarkPayloadFromFlags(engine, cliArgs{opts: opts, flags: map[string]bool{"quiet": true}})
+		if err != nil {
+			t.Fatalf("%s: %v", engine, err)
+		}
+		submit := toBenchmarkSubmit(payload)
+		if submit["engineName"] != "localai" || submit["engineRepository"] != "https://github.com/mudler/LocalAI" || submit["engineVersion"] != "v5.0.1" {
+			t.Fatalf("%s: engine = %v, repository = %v, version = %v", engine, submit["engineName"], submit["engineRepository"], submit["engineVersion"])
+		}
+		if _, unlisted := listedEngine(engine); unlisted {
+			t.Fatalf("%s: treated as an unlisted engine", engine)
+		}
+	}
+	if cmd := localServerCommand("localai", cliArgs{opts: map[string]string{"port": "9090"}, flags: map[string]bool{}}); cmd != "local-ai run --address 127.0.0.1:9090" {
+		t.Fatalf("server command = %q", cmd)
+	}
+}
+
 func TestNormalizeEngineNameRecognizesZMLLLMDAliases(t *testing.T) {
 	for _, alias := range []string{"llmd", "ZML", "zml/llmd", "ZML LLMD"} {
 		if got := normalizeEngineName(alias); got != "llmd" {
