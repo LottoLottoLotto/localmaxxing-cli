@@ -8178,6 +8178,8 @@ func normalizeEngineName(value string) string {
 		return "e"
 	case "localai", "local-ai", "local ai", "local.ai", "localai.io":
 		return "localai"
+	case "ttmx", "tenstorrentmaxxing", "tenstorrent-maxxing", "tenstorrent maxxing":
+		return "ttmx"
 	case "":
 		return ""
 	default:
