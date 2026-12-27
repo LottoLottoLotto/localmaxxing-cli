@@ -3395,6 +3395,74 @@ func TestAuthLoginHandlesSlowDownAccessDeniedAndMergesConfig(t *testing.T) {
 	requireCliErrorCode(t, err, "auth_device_error")
 }
 
+func TestAuthLoginStartAndPollScopedKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("LMX_API_KEY", "")
+
+	var gotScope, gotName, gotDeviceCode string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/device/code":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotScope = body["scope"]
+			gotName = body["name"]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"deviceCode":              "dev_two_step",
+				"userCode":                "ABCD-2345",
+				"scope":                   "RENT_HOST",
+				"name":                    "P150 Host",
+				"verificationUri":         "http://example.test/auth/device",
+				"verificationUriComplete": "http://example.test/auth/device?code=ABCD-2345",
+			})
+		case "/api/auth/device/token":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotDeviceCode = body["deviceCode"]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key":   "bhk_abcdef0123456789abcdef0123456789abcdef01",
+				"scope": "RENT_HOST",
+				"name":  "P150 Host",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// Step 1: --start returns immediately without polling.
+	if err := runWithArgs(cliArgs{
+		positional: []string{"auth", "login"},
+		opts:       map[string]string{"api-url": server.URL, "scope": "rent_host", "name": "P150 Host"},
+		flags:      map[string]bool{"start": true, "json": true},
+	}); err != nil {
+		t.Fatalf("auth login --start failed: %v", err)
+	}
+	if gotScope != "rent_host" || gotName != "P150 Host" {
+		t.Fatalf("unexpected start payload: scope=%q name=%q", gotScope, gotName)
+	}
+	if gotDeviceCode != "" {
+		t.Fatalf("--start should not poll /token, got deviceCode=%q", gotDeviceCode)
+	}
+
+	// Step 2: --poll exchanges the deviceCode and saves the key + scope.
+	if err := runWithArgs(cliArgs{
+		positional: []string{"auth", "login"},
+		opts:       map[string]string{"api-url": server.URL, "poll": "dev_two_step", "auth-timeout": "2s"},
+		flags:      map[string]bool{"json": true},
+	}); err != nil {
+		t.Fatalf("auth login --poll failed: %v", err)
+	}
+	if gotDeviceCode != "dev_two_step" {
+		t.Fatalf("polled deviceCode = %q, want dev_two_step", gotDeviceCode)
+	}
+	cfg := loadConfig()
+	if cfg["apiKey"] != "bhk_abcdef0123456789abcdef0123456789abcdef01" || cfg["apiKeyScope"] != "RENT_HOST" {
+		t.Fatalf("unexpected saved config: %#v", cfg)
+	}
+}
+
 func TestAuthKeyManagementCommandsUseExistingAPIKey(t *testing.T) {
 	t.Setenv("LMX_API_KEY", "bhk_test")
 	seen := map[string]bool{}

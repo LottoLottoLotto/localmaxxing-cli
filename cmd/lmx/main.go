@@ -383,7 +383,7 @@ func knownTopLevel(cmd string) bool {
 
 func isBooleanOption(key string) bool {
 	switch key {
-	case "help", "json-status", "dry-run", "quiet", "logout", "no-browser", "default",
+	case "help", "json-status", "dry-run", "quiet", "logout", "no-browser", "start", "default",
 		"submit", "print", "json", "verbose", "yes", "force", "rerun",
 		"include-server-metadata", "enable-prefix-caching", "flash-attn", "no-flash-attn",
 		"no-stream", "missing-only", "all-missing", "keep-images", "native-tools", "oracle",
@@ -1053,33 +1053,80 @@ func handleAuth(args cliArgs) error {
 
 func handleAuthLogin(args cliArgs) error {
 	base := strings.TrimRight(apiURL(args), "/")
-	parsed, err := fetchJSON("POST", base+"/api/auth/device/code", "", map[string]any{})
-	if err != nil {
-		return err
-	}
-	obj := asObject(parsed)
-	deviceCode := stringValue(obj["deviceCode"])
-	userCode := stringValue(obj["userCode"])
-	verificationURI := stringValue(obj["verificationUri"])
-	verificationURIComplete := stringValue(obj["verificationUriComplete"])
-	if verificationURI == "" {
-		verificationURI = base + "/auth/device"
-	}
-	if deviceCode == "" || userCode == "" {
-		return cliError{"auth_device_code_invalid", "Device authorization response did not include deviceCode and userCode.", nil, parsed}
+	startOnly := hasFlag(args, "start")
+	pollDeviceCode := strings.TrimSpace(opt(args, "poll"))
+	if startOnly && pollDeviceCode != "" {
+		return cliError{"invalid_option", "Cannot combine --start and --poll.", []string{"Run lmx auth login --start to get a deviceCode, then lmx auth login --poll <deviceCode>."}, nil}
 	}
 
-	openURL := verificationURI
-	if verificationURIComplete != "" {
-		openURL = verificationURIComplete
-	}
-	statusFields := map[string]any{"verificationUri": verificationURI, "userCode": userCode}
-	if verificationURIComplete != "" {
-		statusFields["verificationUriComplete"] = verificationURIComplete
-	}
-	printStatus(args, "auth_device_code", statusFields)
-	if !hasFlag(args, "no-browser") {
-		openBrowser(openURL)
+	deviceCode := pollDeviceCode
+	if deviceCode == "" {
+		codeBody := map[string]any{}
+		if scope := strings.TrimSpace(opt(args, "scope")); scope != "" {
+			codeBody["scope"] = scope
+		}
+		if name := strings.TrimSpace(opt(args, "name")); name != "" {
+			codeBody["name"] = name
+		}
+		parsed, err := fetchJSON("POST", base+"/api/auth/device/code", "", codeBody)
+		if err != nil {
+			return err
+		}
+		obj := asObject(parsed)
+		deviceCode = stringValue(obj["deviceCode"])
+		userCode := stringValue(obj["userCode"])
+		verificationURI := stringValue(obj["verificationUri"])
+		verificationURIComplete := stringValue(obj["verificationUriComplete"])
+		expiresAt := stringValue(obj["expiresAt"])
+		scope := stringValue(obj["scope"])
+		keyName := stringValue(obj["name"])
+		if verificationURI == "" {
+			verificationURI = base + "/auth/device"
+		}
+		if deviceCode == "" || userCode == "" {
+			return cliError{"auth_device_code_invalid", "Device authorization response did not include deviceCode and userCode.", nil, parsed}
+		}
+
+		if startOnly {
+			out := map[string]any{
+				"deviceCode":      deviceCode,
+				"userCode":        userCode,
+				"verificationUri": verificationURI,
+			}
+			if verificationURIComplete != "" {
+				out["verificationUriComplete"] = verificationURIComplete
+			}
+			if expiresAt != "" {
+				out["expiresAt"] = expiresAt
+			}
+			if scope != "" {
+				out["scope"] = scope
+			}
+			if keyName != "" {
+				out["name"] = keyName
+			}
+			printInfo(args, "auth_device_code", out)
+			return nil
+		}
+
+		openURL := verificationURI
+		if verificationURIComplete != "" {
+			openURL = verificationURIComplete
+		}
+		statusFields := map[string]any{"verificationUri": verificationURI, "userCode": userCode}
+		if verificationURIComplete != "" {
+			statusFields["verificationUriComplete"] = verificationURIComplete
+		}
+		if scope != "" {
+			statusFields["scope"] = scope
+		}
+		if keyName != "" {
+			statusFields["name"] = keyName
+		}
+		printStatus(args, "auth_device_code", statusFields)
+		if !hasFlag(args, "no-browser") {
+			openBrowser(openURL)
+		}
 	}
 
 	pollInterval, err := authDurationOption(args, "auth-poll-interval", 5*time.Second)
@@ -1131,13 +1178,23 @@ func handleAuthLogin(args cliArgs) error {
 				cfg["apiKey"] = key
 				cfg["authProvider"] = "device"
 				cfg["authSavedAt"] = time.Now().UTC().Format(time.RFC3339)
+				if scope := stringValue(tokenObj["scope"]); scope != "" {
+					cfg["apiKeyScope"] = scope
+				}
 				if err := saveConfig(cfg); err != nil {
 					return err
 				}
 				if humanOutput(args) {
 					fmt.Println()
 				}
-				printInfo(args, "auth_saved", map[string]any{"path": configFile(), "key": redactKey(key)})
+				savedInfo := map[string]any{"path": configFile(), "key": redactKey(key)}
+				if scope := stringValue(tokenObj["scope"]); scope != "" {
+					savedInfo["scope"] = scope
+				}
+				if name := stringValue(tokenObj["name"]); name != "" {
+					savedInfo["name"] = name
+				}
+				printInfo(args, "auth_saved", savedInfo)
 				return nil
 			case "authorization_pending":
 				if humanOutput(args) {
@@ -12582,6 +12639,10 @@ var usageExamples = []string{
 const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: https://www.localmaxxing.com)
   --api-key <key>          API key, defaults to LMX_API_KEY, then saved config
   --no-browser            Do not open the device-login browser automatically
+  --start                  auth login: print deviceCode + verificationUriComplete and exit without polling
+  --poll <deviceCode>      auth login: poll an existing deviceCode started with --start
+  --scope <scope>          auth login: requested API key scope (full or rent_host)
+  --name <label>           auth login / keys create: human label for the API key
   --profile <name>         Load saved defaults from lmx profile save
   --model <hfId>           HuggingFace model ID
   --hf-id <hfId>           Canonical HuggingFace model ID for deferred terminal submit
