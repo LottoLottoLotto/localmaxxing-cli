@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"strings"
 )
 
@@ -50,8 +52,12 @@ func handleMail(sub string, args cliArgs) error {
 		return handleMailToken(args)
 	case "account":
 		return handleMailAccount(args)
+	case "revoke":
+		return handleMailRevoke(args)
+	case "setup":
+		return handleMailSetup(args)
 	}
-	return cliError{"unknown_subcommand", "Unknown mail subcommand: " + sub, []string{"Use lmx mail token or lmx mail account."}, map[string]any{"subcommand": sub}}
+	return cliError{"unknown_subcommand", "Unknown mail subcommand: " + sub, []string{"Use lmx mail setup, lmx mail token, lmx mail account, or lmx mail revoke."}, map[string]any{"subcommand": sub}}
 }
 
 func describeMailLimits(l mailLimits) string {
@@ -124,5 +130,113 @@ func handleMailAccount(args cliArgs) error {
 		addresses[i] = agent.Address
 	}
 	fmt.Printf("Agents: %s\n", strings.Join(addresses, ", "))
+	return nil
+}
+
+func handleMailRevoke(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx mail revoke revokes all agent mail tokens for your account and needs your API key.")
+	}
+	parsed, err := fetchJSON("DELETE", apiURL(args)+"/api/mail/tokens", key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	revoked := int(numberField(asObject(parsed), "revoked"))
+	fmt.Printf("Revoked %d mail token(s). Existing agents and mail are unchanged; run `lmx mail token` to issue a new token.\n", revoked)
+	return nil
+}
+
+// handleMailSetup issues a mail token and, when `mmx` is on PATH, runs `mmx login`
+// (and `mmx init <name>@<domain>` when a name is given via --name or positional arg).
+func handleMailSetup(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx mail setup provisions your agent mail token and configures mmx; it needs your API key.")
+	}
+	agentName := firstNonEmpty(opt(args, "name"), opt(args, "agent"))
+	if agentName == "" && len(args.positional) > 2 {
+		agentName = strings.TrimSpace(args.positional[2])
+	}
+	parsed, err := fetchJSON("POST", apiURL(args)+"/api/mail/token", key, nil)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(parsed)
+	var issued mailToken
+	if err := json.Unmarshal(raw, &issued); err != nil || issued.Token == "" || issued.Domain == "" {
+		return fmt.Errorf("unexpected answer from %s/api/mail/token", apiURL(args))
+	}
+	mmxPath, lookupErr := exec.LookPath("mmx")
+	if lookupErr != nil {
+		if hasFlag(args, "json") {
+			printJSON(args, map[string]any{
+				"domain":       issued.Domain,
+				"account":      issued.Account,
+				"token":        issued.Token,
+				"limits":       issued.Limits,
+				"mmxInstalled": false,
+			})
+			return nil
+		}
+		fmt.Printf("Issued mail token for %s (account %s), but `mmx` was not found on PATH.\n\n", issued.Domain, issued.Account)
+		fmt.Println("Install mmx and run:")
+		fmt.Println("  go install github.com/LottoLottoLotto/mailmaxxing/cmd/mmx@latest")
+		fmt.Printf("  mmx login %s --token %s\n", issued.Domain, issued.Token)
+		if agentName != "" {
+			fmt.Printf("  mmx init %s@%s\n", agentName, issued.Domain)
+		} else {
+			fmt.Printf("  mmx init NAME@%s\n", issued.Domain)
+		}
+		return nil
+	}
+	runMMX := func(mmxArgs ...string) error {
+		cmd := exec.Command(mmxPath, mmxArgs...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("mmx %s failed: %w (%s)", strings.Join(mmxArgs, " "), err, strings.TrimSpace(out.String()))
+		}
+		return nil
+	}
+	if err := runMMX("login", issued.Domain, "--token", issued.Token); err != nil {
+		return err
+	}
+	address := ""
+	if agentName != "" {
+		address = agentName
+		if !strings.Contains(address, "@") {
+			address = agentName + "@" + issued.Domain
+		}
+		if err := runMMX("init", address); err != nil {
+			return err
+		}
+	}
+	if hasFlag(args, "json") {
+		out := map[string]any{
+			"domain":       issued.Domain,
+			"account":      issued.Account,
+			"limits":       issued.Limits,
+			"mmxInstalled": true,
+			"loggedIn":     true,
+		}
+		if address != "" {
+			out["address"] = address
+		}
+		printJSON(args, out)
+		return nil
+	}
+	fmt.Printf("Logged mmx into %s (account %s).\n", issued.Domain, issued.Account)
+	fmt.Printf("Limits: %s\n", describeMailLimits(issued.Limits))
+	if address != "" {
+		fmt.Printf("Initialized agent: %s\n", address)
+	} else {
+		fmt.Printf("Next: mmx init NAME@%s\n", issued.Domain)
+	}
 	return nil
 }

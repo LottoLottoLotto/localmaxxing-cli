@@ -267,7 +267,7 @@ func commandAuthentication(name string) string {
 	switch {
 	case strings.HasPrefix(name, "report create"), strings.HasPrefix(name, "report edit"), strings.HasPrefix(name, "report image"), strings.HasPrefix(name, "report publish"), strings.HasPrefix(name, "report unpublish"), strings.HasPrefix(name, "report delete"):
 		return "required"
-	case strings.HasPrefix(name, "auth keys"), strings.Contains(name, "submit"), name == "setups", strings.HasPrefix(name, "setups "), name == "rent host", name == "rent connect", name == "rent publish", name == "rent stats", name == "mail token", name == "mail account":
+	case strings.HasPrefix(name, "auth keys"), strings.Contains(name, "submit"), name == "setups", strings.HasPrefix(name, "setups "), name == "rent host", name == "rent connect", name == "rent publish", name == "rent stats", name == "mail token", name == "mail account", name == "mail revoke", name == "mail setup":
 		return "required"
 	case name == "auth", name == "report", name == "report list", name == "report show", name == "eval lm-eval", name == "rent", name == "rent list":
 		return "optional"
@@ -300,6 +300,10 @@ func commandSideEffects(name string) []string {
 		return []string{"performs a read-only network request"}
 	case name == "mail token":
 		return []string{"creates your LocalMaxxing agent mail account if needed and issues a new mail account token (the previous ones stay valid)"}
+	case name == "mail revoke":
+		return []string{"revokes all mail account tokens for your LocalMaxxing account (existing agents and mail stay)"}
+	case name == "mail setup":
+		return []string{"issues a mail account token and configures the local mmx client (mmx login, and mmx init if an agent name is provided)"}
 	case name == "rent publish":
 		return []string{"replaces the listing's models, prices and reported weights (emx weights per model, with --source) on LocalMaxxing (--dry-run: read-only); reads the emx gateway with EMX_API_KEY"}
 	case name == "context":

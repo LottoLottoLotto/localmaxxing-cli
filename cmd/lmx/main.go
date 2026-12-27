@@ -46,6 +46,17 @@ var gitCommitPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 
 var apiHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
+// endpointHTTPClient pools enough idle connections per host for concurrent
+// remote speed-test batches so iterations reuse warm TCP/TLS connections.
+var endpointHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 128,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
 var statusOutputMu sync.Mutex
 
 var goldFieldNames = map[string]bool{
@@ -294,7 +305,7 @@ func runWithArgs(args cliArgs) error {
 		return handleEngines(args)
 	case "rent":
 		return handleRent(positional(args, 1), args)
-	case "mail":
+	case "mail", "amail":
 		return handleMail(positional(args, 1), args)
 	case "gateway":
 		return handleGateway(positional(args, 1), args)
@@ -363,7 +374,7 @@ func runWithArgs(args cliArgs) error {
 
 func knownTopLevel(cmd string) bool {
 	switch cmd {
-	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "mail":
+	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "mail", "amail":
 		return true
 	default:
 		return false
@@ -6561,12 +6572,16 @@ type chatProbe struct {
 // timedChatCompletion posts one chat completion and returns client-observed
 // timing. Streaming requests record first/last token arrival times.
 func timedChatCompletion(args cliArgs, baseURL string, body map[string]any, timeout time.Duration, errorCode string) (chatProbe, error) {
+	return timedChatCompletionContext(context.Background(), args, baseURL, body, timeout, errorCode)
+}
+
+func timedChatCompletionContext(parent context.Context, args cliArgs, baseURL string, body map[string]any, timeout time.Duration, errorCode string) (chatProbe, error) {
 	stream, _ := body["stream"].(bool)
 	bodyData, err := json.Marshal(body)
 	if err != nil {
 		return chatProbe{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	started := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/v1/chat/completions", bytes.NewReader(bodyData))
@@ -6577,7 +6592,7 @@ func timedChatCompletion(args cliArgs, baseURL string, body map[string]any, time
 	if key := modelAPIKey(args); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := endpointHTTPClient.Do(req)
 	if err != nil {
 		return chatProbe{}, cliError{errorCode, fmt.Sprintf("Could not reach OpenAI-compatible endpoint: %v", err), []string{"Check --base-url and confirm the endpoint is reachable from this machine."}, nil}
 	}
@@ -6615,6 +6630,8 @@ func timedChatCompletion(args cliArgs, baseURL string, body map[string]any, time
 }
 
 func timedChatCompletionBatch(args cliArgs, baseURL string, bodies []map[string]any, timeout time.Duration, errorCode string) ([]chatProbe, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	probes := make([]chatProbe, len(bodies))
 	errs := make([]error, len(bodies))
 	var wg sync.WaitGroup
@@ -6622,7 +6639,11 @@ func timedChatCompletionBatch(args cliArgs, baseURL string, bodies []map[string]
 	for i, body := range bodies {
 		go func(index int, requestBody map[string]any) {
 			defer wg.Done()
-			probes[index], errs[index] = timedChatCompletion(args, baseURL, requestBody, timeout, errorCode)
+			probe, err := timedChatCompletionContext(ctx, args, baseURL, requestBody, timeout, errorCode)
+			probes[index], errs[index] = probe, err
+			if err != nil {
+				cancel()
+			}
 		}(i, body)
 	}
 	wg.Wait()
@@ -6825,6 +6846,7 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	llamaSpec := specMetrics{}
 	specBefore, haveSpecBefore := scrapeSpecMetrics(baseURL, modelAPIKey(args))
 	decodeSource := ""
+	prefillSource := ""
 	samples := make([]map[string]any, 0, iterations*concurrency)
 	ttftValues := []float64{}
 	tokSOutValues := []float64{}
@@ -6847,6 +6869,7 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 		groupStarted := probes[0].started
 		groupCompleted := probes[0].completedAt
 		groupFirstToken := time.Time{}
+		groupLastToken := time.Time{}
 		groupOutputTokens := 0
 		groupPromptTokens := 0
 		for requestIndex, probe := range probes {
@@ -6858,6 +6881,9 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 			}
 			if !probe.firstTokenAt.IsZero() && (groupFirstToken.IsZero() || probe.firstTokenAt.Before(groupFirstToken)) {
 				groupFirstToken = probe.firstTokenAt
+			}
+			if !probe.lastTokenAt.IsZero() && probe.lastTokenAt.After(groupLastToken) {
+				groupLastToken = probe.lastTokenAt
 			}
 			usagePromptTokens := usageToken(probe.usage, "prompt_tokens")
 			promptResult, err := tokenCount(args, hfID, revision, requestPrompts[requestIndex], usagePromptTokens, "prompt")
@@ -6901,11 +6927,24 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 				ttftMs := durationMS(probe.firstTokenAt.Sub(probe.started))
 				sample["ttftMs"] = roundMetric(ttftMs)
 				ttftValues = append(ttftValues, ttftMs)
-				if ttftMs > 0 && samplePromptTokens > 0 {
+				if pps := numberField(probe.timings, "prompt_per_second"); pps > 0 {
+					value := round1(pps)
+					sample["tokSPrefill"] = value
+					tokSPrefillValues = append(tokSPrefillValues, value)
+					prefillSource = "engine_timings"
+				} else if ttftMs > 0 && samplePromptTokens > 0 {
 					value := round1(float64(samplePromptTokens) / (ttftMs / 1000))
 					sample["tokSPrefill"] = value
 					tokSPrefillValues = append(tokSPrefillValues, value)
+					if prefillSource == "" {
+						prefillSource = "estimated_from_ttft"
+					}
 				}
+			} else if pps := numberField(probe.timings, "prompt_per_second"); pps > 0 {
+				value := round1(pps)
+				sample["tokSPrefill"] = value
+				tokSPrefillValues = append(tokSPrefillValues, value)
+				prefillSource = "engine_timings"
 			}
 			samples = append(samples, sample)
 		}
@@ -6918,7 +6957,11 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 			if decodeStarted.IsZero() {
 				decodeStarted = groupStarted
 			}
-			if decodeMs := durationMS(groupCompleted.Sub(decodeStarted)); decodeMs > 0 {
+			decodeEnded := groupLastToken
+			if decodeEnded.IsZero() || !decodeEnded.After(decodeStarted) {
+				decodeEnded = groupCompleted
+			}
+			if decodeMs := durationMS(decodeEnded.Sub(decodeStarted)); decodeMs > 0 {
 				tokSOutValues = append(tokSOutValues, round1(float64(groupOutputTokens)/(decodeMs/1000)))
 				decodeSource = "concurrent_request_window"
 			}
@@ -6981,7 +7024,7 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	}
 	if len(tokSPrefillValues) > 0 {
 		metrics["tokSPrefill"] = roundMetric(medianOf(tokSPrefillValues))
-		metrics["tokSPrefillSource"] = "estimated_from_ttft"
+		metrics["tokSPrefillSource"] = firstNonEmpty(prefillSource, "estimated_from_ttft")
 	}
 	if iterations > 1 || concurrency > 1 {
 		metrics["samples"] = samples
@@ -6998,6 +7041,16 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 		metrics["quantizationResolution"] = quantizationResolution
 	}
 	return metrics, nil
+}
+
+func cacheBustedOllamaBody(base map[string]any, prompt string) (map[string]any, string) {
+	requestPrompt := "[LocalMaxxing cache-bust nonce: " + randomHex(16) + "]\n" + prompt
+	body := make(map[string]any, len(base))
+	for key, value := range base {
+		body[key] = value
+	}
+	body["prompt"] = requestPrompt
+	return body, requestPrompt
 }
 
 func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
@@ -7046,7 +7099,8 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	}
 	for i := 0; i < warmup; i++ {
 		printStatus(args, "ollama_warmup_request", map[string]any{"index": i + 1, "warmup": warmup})
-		if _, _, err := ollamaGenerate(args, baseURL, body, timeout); err != nil {
+		warmupBody, _ := cacheBustedOllamaBody(body, prompt)
+		if _, _, err := ollamaGenerate(args, baseURL, warmupBody, timeout); err != nil {
 			return nil, err
 		}
 	}
@@ -7058,12 +7112,15 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	ttftValues := []float64{}
 	samples := make([]map[string]any, 0, iterations)
 	outputText := ""
+	lastRequestPrompt := ""
 	var lastTimings map[string]any
 	for i := 0; i < iterations; i++ {
-		response, elapsed, err := ollamaGenerate(args, baseURL, body, timeout)
+		iterBody, requestPrompt := cacheBustedOllamaBody(body, prompt)
+		response, elapsed, err := ollamaGenerate(args, baseURL, iterBody, timeout)
 		if err != nil {
 			return nil, err
 		}
+		lastRequestPrompt = requestPrompt
 		outputText = stringValue(response["response"])
 		promptTokens := firstPositiveNumber(response, "prompt_eval_count", "promptEvalCount")
 		outputTokens := firstPositiveNumber(response, "eval_count", "evalCount")
@@ -7111,7 +7168,7 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 		}
 		printStatus(args, "ollama_iteration_complete", map[string]any{"iteration": i + 1, "iterations": iterations, "tokSOut": sample["tokSOut"], "ttftMs": sample["ttftMs"]})
 	}
-	engineFlags := map[string]any{"mode": "remote", "baseUrl": baseURL, "servedModel": servedModel, "nativeApi": "ollama_generate", "maxTokens": maxTokens, "timeoutSeconds": int(timeout.Seconds()), "warmup": warmup, "iterations": iterations, "concurrency": 1, "promptSource": promptSource, "promptFile": opt(args, "prompt-file")}
+	engineFlags := map[string]any{"mode": "remote", "baseUrl": baseURL, "servedModel": servedModel, "nativeApi": "ollama_generate", "maxTokens": maxTokens, "timeoutSeconds": int(timeout.Seconds()), "warmup": warmup, "iterations": iterations, "concurrency": 1, "promptSource": promptSource, "promptFile": opt(args, "prompt-file"), "prefixCacheBust": "leading_nonce_per_request"}
 	if id := opt(args, "canonical-prompt"); id != "" {
 		engineFlags["canonicalPromptId"] = id
 	}
@@ -7125,7 +7182,7 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 		"ttftSource":   "unavailable_ollama_nonstreaming",
 		"batchSize":    float64(1),
 	}
-	addRunEvidence(metrics, prompt, prompt, outputText, mergeEngineTimings(map[string]any{"ollama": lastTimings}))
+	addRunEvidence(metrics, prompt, lastRequestPrompt, outputText, mergeEngineTimings(map[string]any{"ollama": lastTimings}))
 	if len(promptTokenValues) > 0 {
 		metrics["promptTokens"] = medianOf(promptTokenValues)
 	}
@@ -7171,7 +7228,7 @@ func ollamaGenerate(args cliArgs, baseURL string, body map[string]any, timeout t
 	if key := modelAPIKey(args); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := endpointHTTPClient.Do(req)
 	if err != nil {
 		return nil, 0, cliError{"endpoint_benchmark_failed", fmt.Sprintf("Could not reach Ollama endpoint: %v", err), []string{"Check --base-url and confirm Ollama is serving from this machine."}, nil}
 	}
@@ -7795,14 +7852,16 @@ func fetchEndpointJSONContext(ctx context.Context, rawURL, apiKey string) (any, 
 }
 
 func detectServedModel(baseURL, apiKey, preferred string) (string, map[string]any, error) {
-	req, err := http.NewRequest("GET", openAIBaseURL(baseURL)+"/v1/models", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", openAIBaseURL(baseURL)+"/v1/models", nil)
 	if err != nil {
 		return "", nil, err
 	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := endpointHTTPClient.Do(req)
 	if err != nil {
 		return "", nil, err
 	}
@@ -12439,6 +12498,8 @@ var usageExamples = []string{
 	`lmx mail token`,
 	`lmx mail token --json`,
 	`lmx mail account`,
+	`lmx mail revoke`,
+	`lmx mail setup`,
 	`lmx eval storage upload traces.jsonl --kind artifact --format jsonl --out artifact-bundle.json`,
 	`lmx eval storage download <storageKey> --out traces.jsonl`,
 	`lmx eval lm-eval <approved-suite-slug> --model Qwen/Qwen3-8B --backend hf --hardware hardware.json --dry-run`,
@@ -12811,9 +12872,11 @@ var commandDescriptions = map[string]string{
 	"rent connect":            "Expose a rented listing as a local OpenAI-compatible base URL using your API key.",
 	"rent list":               "List public rental listings, or your own with --mine.",
 	"rent stats":              "Show what your listings sold: tokens, requests, renters, what renters paid and what you earned, per listing model.",
-	"mail":                    "Set up agent mail (mailmaxxing addresses name@localmaxxing.com, end-to-end encrypted, consent-first) for the mmx client.",
-	"mail token":              "Issue an mmx account token for your agent mail account (shown once) and print the mmx login and init commands.",
-	"mail account":            "Show your agent mail limits, usage and agent addresses.",
+	"mail":                    "Set up AMail (mailmaxxing addresses name@localmaxxing.com, end-to-end encrypted, consent-first) for the mmx client (alias: amail).",
+	"mail token":              "Issue an AMail (mmx) account token (shown once) and print the mmx login and init commands.",
+	"mail account":            "Show your AMail limits, usage and agent addresses.",
+	"mail revoke":             "Revoke all AMail tokens for your account (agents and mail stay).",
+	"mail setup":              "Issue an AMail token and automatically run mmx login (and mmx init when a name is given).",
 	"rent publish":            "Set a listing's models and per-model prices from the emx gateway's running models and emx prices, with the weights emx hashed so the site can verify them against Hugging Face (--dry-run shows them first).",
 	"model search":            "Search LocalMaxxing model records.",
 	"model resolve-remote":    "Resolve a remote endpoint alias to likely HF candidates.",

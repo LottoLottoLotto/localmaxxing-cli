@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3779,5 +3780,125 @@ func TestDFlash2FieldsSurviveSubmissionRemapAndRerun(t *testing.T) {
 		opt(args, "spec-num-tokens") != "8" || opt(args, "spec-draft-window-size") != "16" ||
 		!hasFlag(args, "spec-decoding") {
 		t.Fatalf("rerun args = %#v", args)
+	}
+}
+
+func TestTimedChatCompletionBatchCancelsSiblingsOnError(t *testing.T) {
+	siblingEntered := make(chan struct{})
+	siblingCancelled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		msg, _ := msgs[0].(map[string]any)
+		if msg["content"] == "fail" {
+			<-siblingEntered
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		close(siblingEntered)
+		select {
+		case <-r.Context().Done():
+			siblingCancelled <- struct{}{}
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	bodies := []map[string]any{
+		{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "fail"}}, "stream": true},
+		{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "slow"}}, "stream": true},
+	}
+	start := time.Now()
+	_, err := timedChatCompletionBatch(cliArgs{opts: map[string]string{}, flags: map[string]bool{}}, srv.URL, bodies, 5*time.Second, "endpoint_benchmark_failed")
+	if err == nil {
+		t.Fatal("expected error from failing batch request")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("batch took %s after first error, want sibling cancelled promptly", elapsed)
+	}
+	select {
+	case <-siblingCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("sibling request context was not cancelled")
+	}
+}
+
+func TestMeasureOpenAIEndpointPrefersEngineTimingsPrefill(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+			flusher.Flush()
+			time.Sleep(20 * time.Millisecond)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":16},\"timings\":{\"prompt_per_second\":4321.5}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			flusher.Flush()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	args := cliArgs{
+		opts:  map[string]string{"base-url": srv.URL, "warmup": "0", "iterations": "1"},
+		flags: map[string]bool{},
+	}
+	metrics, err := measureOpenAIEndpoint(args, "org/test-model")
+	if err != nil {
+		t.Fatalf("measureOpenAIEndpoint: %v", err)
+	}
+	if metrics["tokSPrefillSource"] != "engine_timings" {
+		t.Fatalf("tokSPrefillSource = %v, want engine_timings", metrics["tokSPrefillSource"])
+	}
+	if metrics["tokSPrefill"] != 4321.5 {
+		t.Fatalf("tokSPrefill = %v, want 4321.5", metrics["tokSPrefill"])
+	}
+}
+
+func TestMeasureOllamaEndpointCacheBustsEachRequest(t *testing.T) {
+	var mu sync.Mutex
+	var prompts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		prompts = append(prompts, stringValue(body["prompt"]))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":"hello","prompt_eval_count":32,"eval_count":16,"prompt_eval_duration":100000000,"eval_duration":200000000,"total_duration":300000000}`))
+	}))
+	defer srv.Close()
+
+	args := cliArgs{
+		opts:  map[string]string{"base-url": srv.URL, "served-model": "llama3", "warmup": "1", "iterations": "2"},
+		flags: map[string]bool{},
+	}
+	metrics, err := measureOllamaEndpoint(args, "org/llama3")
+	if err != nil {
+		t.Fatalf("measureOllamaEndpoint: %v", err)
+	}
+	if len(prompts) != 3 {
+		t.Fatalf("saw %d prompts, want 3 (1 warmup + 2 iterations)", len(prompts))
+	}
+	seen := map[string]bool{}
+	for _, p := range prompts {
+		if !strings.HasPrefix(p, "[LocalMaxxing cache-bust nonce: ") {
+			t.Fatalf("prompt missing cache-bust nonce: %q", p)
+		}
+		if seen[p] {
+			t.Fatalf("duplicate prompt across requests: %q", p)
+		}
+		seen[p] = true
+	}
+	flags := asObject(metrics["engineFlags"])
+	if flags["prefixCacheBust"] != "leading_nonce_per_request" {
+		t.Fatalf("prefixCacheBust = %v, want leading_nonce_per_request", flags["prefixCacheBust"])
 	}
 }
