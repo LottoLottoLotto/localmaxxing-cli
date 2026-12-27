@@ -1076,3 +1076,97 @@ func TestRevokeByAPIKeyHash(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamIdleTimeoutAbortsStalledAgent(t *testing.T) {
+	e := newTestEnv(t, func(cfg *Config) {
+		cfg.ResponseIdleTimeout = 150 * time.Millisecond
+	})
+	release := make(chan struct{})
+	defer close(release)
+	if _, err := e.connect(testKey, "", func(req *http.Request, conn net.Conn) {
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"+
+			"e\r\ndata: hello\n\n\r\n")
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitAgents(1)
+	res := e.forward("POST", "/v1/chat/completions")
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	start := time.Now()
+	_, err := io.ReadAll(res.Body)
+	if err == nil {
+		t.Fatal("expected stream read error when agent stalls past ResponseIdleTimeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("idle abort took %s, want ~150ms", elapsed)
+	}
+}
+
+func TestSiteListingMaxConcurrencyCapsAgent(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.agentConcurrency = 16 // agent advertises 16, but site authorizes maxConcurrency=4
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
+	defer closeRelease()
+	if _, err := e.connect(testKey, "", func(req *http.Request, conn net.Conn) {
+		started <- struct{}{}
+		<-release
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitAgents(1)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := e.forward("POST", "/v1/chat/completions")
+			_, _ = io.ReadAll(res.Body)
+			res.Body.Close()
+		}()
+	}
+	for range 4 {
+		<-started
+	}
+	res := e.forward("POST", "/v1/chat/completions")
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable || relayErrorCode(t, res) != "no_agent" {
+		t.Fatalf("5th concurrent request = %d (%s), want 503 no_agent", res.StatusCode, relayErrorCode(t, res))
+	}
+	closeRelease()
+	wg.Wait()
+}
+
+func TestAuthorizeDoesNotFollowRedirects(t *testing.T) {
+	var targetHit atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	srv, err := New(Config{
+		SiteURL:         redirecting.URL,
+		InternalSecret:  testInternalSecret,
+		AuthorizeSecret: testAuthorizeSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.authorize(context.Background(), testKey, []string{testListing}); err == nil {
+		t.Fatal("expected authorize to fail on redirect")
+	}
+	if targetHit.Load() {
+		t.Fatal("authorize followed a redirect to another URL")
+	}
+}

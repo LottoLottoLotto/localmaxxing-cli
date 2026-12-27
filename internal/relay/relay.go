@@ -68,6 +68,9 @@ type Config struct {
 	Reauthorize time.Duration
 	// ResponseHeaderTimeout bounds waiting for an agent's response headers (default 120s).
 	ResponseHeaderTimeout time.Duration
+	// ResponseIdleTimeout bounds waiting for the next body chunk from an agent
+	// after response headers arrive (default 120s).
+	ResponseIdleTimeout time.Duration
 	// HandshakeTimeout bounds the whole agent handshake: control stream
 	// accept plus hello (default 5s).
 	HandshakeTimeout time.Duration
@@ -108,6 +111,8 @@ const (
 	maxListingsPerAgent = 50
 	maxAgentConcurrency = 256
 	writeTimeout        = 30 * time.Second
+	drainWriteTimeout   = 2 * time.Second
+	revokeWriteTimeout  = 2 * time.Second
 	// Agent response header limits (status line + header block).
 	maxResponseHeaderBytes  = 64 << 10
 	maxResponseHeaderFields = 100
@@ -183,6 +188,7 @@ type agent struct {
 	keyHash        string // hex sha256 of apiKey
 	authStarted    time.Time
 	listings       []string
+	listingCaps    map[string]int
 	maxConcurrency int
 	session        *yamux.Session
 	control        *relayproto.Conn
@@ -204,7 +210,10 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+		cfg.HTTPClient = &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	if cfg.Heartbeat <= 0 {
 		cfg.Heartbeat = relayproto.DefaultHeartbeat
@@ -214,6 +223,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.ResponseHeaderTimeout <= 0 {
 		cfg.ResponseHeaderTimeout = 120 * time.Second
+	}
+	if cfg.ResponseIdleTimeout <= 0 {
+		cfg.ResponseIdleTimeout = 120 * time.Second
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = DefaultHandshakeTimeout
@@ -292,12 +304,24 @@ func (s *Server) InternalHandler() http.Handler {
 // Close the agents afterwards with Close.
 func (s *Server) Drain(ctx context.Context) error {
 	s.draining.Store(true)
-	for _, ag := range s.snapshot() {
+	agents := s.snapshot()
+	for _, ag := range agents {
 		ag.draining.Store(true)
-		_ = ag.control.Write(relayproto.Notice{Type: relayproto.TypeDrain, Reason: "relay shutting down"}, writeTimeout)
+	}
+	var notified sync.WaitGroup
+	for _, ag := range agents {
+		notified.Add(1)
+		go func(ag *agent) {
+			defer notified.Done()
+			_ = ag.control.Write(relayproto.Notice{Type: relayproto.TypeDrain, Reason: "relay shutting down"}, drainWriteTimeout)
+		}(ag)
 	}
 	done := make(chan struct{})
-	go func() { s.forwards.Wait(); close(done) }()
+	go func() {
+		notified.Wait()
+		s.forwards.Wait()
+		close(done)
+	}()
 	select {
 	case <-done:
 		return nil
@@ -385,6 +409,16 @@ func (a *agent) serves(listing string) bool {
 		}
 	}
 	return false
+}
+
+// concurrencyFor returns the effective concurrency limit for listing: the
+// agent's advertised maxConcurrency capped by the site's listing limit when set.
+func (a *agent) concurrencyFor(listing string) int {
+	limit := a.maxConcurrency
+	if cap := a.listingCaps[listing]; cap > 0 && cap < limit {
+		limit = cap
+	}
+	return limit
 }
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -816,6 +850,7 @@ func (s *Server) handshake(ctx context.Context, session *yamux.Session, apiKey s
 		apiKey:         apiKey,
 		keyHash:        hex.EncodeToString(keyHash[:]),
 		authStarted:    authStarted,
+		listingCaps:    map[string]int{},
 		maxConcurrency: min(max(hello.MaxConcurrency, 1), maxAgentConcurrency),
 		session:        session,
 		control:        control,
@@ -824,6 +859,9 @@ func (s *Server) handshake(ctx context.Context, session *yamux.Session, apiKey s
 	statuses := make([]relayproto.ListingStatus, 0, len(auth.Listings))
 	for _, listing := range auth.Listings {
 		ag.listings = append(ag.listings, listing.ID)
+		if listing.MaxConcurrency > 0 {
+			ag.listingCaps[listing.ID] = listing.MaxConcurrency
+		}
 		statuses = append(statuses, relayproto.ListingStatus{ID: listing.ID, Status: listing.Status})
 	}
 	if code, message := s.register(ag); code != "" {
@@ -928,14 +966,14 @@ func (s *Server) reauthorizeLoop(ag *agent) {
 func (s *Server) revoke(ag *agent, code, message string) {
 	s.log.Info("agent revoked", "agent", ag.id, "owner", ag.ownerID, "code", code)
 	ag.draining.Store(true)
-	_ = ag.control.Write(relayproto.Notice{Type: relayproto.TypeRevoked, Code: code, Message: message}, 5*time.Second)
+	_ = ag.control.Write(relayproto.Notice{Type: relayproto.TypeRevoked, Code: code, Message: message}, revokeWriteTimeout)
 	_ = ag.control.Close()
 	// Give the revoked notice a moment to reach the agent before tearing down.
 	time.AfterFunc(time.Second, ag.close)
 }
 
 // pick returns the least-loaded live agent for a listing with a free slot
-// (below its advertised maxConcurrency) and reserves the slot. busy reports
+// (below its effective concurrency limit) and reserves the slot. busy reports
 // that agents serve the listing but all are full.
 func (s *Server) pick(listing string) (best *agent, busy bool) {
 	s.mu.Lock()
@@ -945,7 +983,7 @@ func (s *Server) pick(listing string) (best *agent, busy bool) {
 			continue
 		}
 		load := ag.inFlight.Load()
-		if load >= int64(ag.maxConcurrency) {
+		if load >= int64(ag.concurrencyFor(listing)) {
 			busy = true
 			continue
 		}
@@ -985,7 +1023,12 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, relayproto.MaxRequestBody))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body is too large")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body is too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "could not read request body")
 		return
 	}
 	ag, busy := s.pick(listing)
@@ -1157,6 +1200,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, ag *agent, meth
 	_ = flusher.Flush()
 	buf := make([]byte, 32<<10)
 	for {
+		_ = stream.SetReadDeadline(time.Now().Add(s.cfg.ResponseIdleTimeout))
 		n, readErr := res.Body.Read(buf)
 		if n > 0 {
 			if written+int64(n) > maxBody {
@@ -1176,6 +1220,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, ag *agent, meth
 		if readErr != nil {
 			if r.Context().Err() != nil {
 				return res.StatusCode, written, "renter_cancelled", true
+			}
+			var netErr net.Error
+			if (errors.As(readErr, &netErr) && netErr.Timeout()) || errors.Is(readErr, yamux.ErrTimeout) {
+				return res.StatusCode, written, "stream_idle_timeout", true
 			}
 			return res.StatusCode, written, "agent_stream_failed", true
 		}
@@ -1326,7 +1374,8 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	for _, ag := range targets {
-		s.revoke(ag, code, refusalMessage(code))
+		ag.draining.Store(true)
+		go s.revoke(ag, code, refusalMessage(code))
 	}
 	writeJSON(w, map[string]any{"revoked": len(targets)})
 }

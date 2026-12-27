@@ -3,7 +3,7 @@
 # Base images are pinned by digest; bump the tag and digest together
 # (docker buildx imagetools inspect <image:tag>). The module stays `go 1.22`
 # for compatibility; the image builds with a supported Go release.
-FROM golang:1.27.3-alpine@sha256:d530cf60723abf1ffae0cd16bb546b379ec0550d2f3815e5b16ed69dbc00fba4 AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
