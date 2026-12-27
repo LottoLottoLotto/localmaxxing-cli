@@ -126,6 +126,11 @@ type rentHostConfig struct {
 	DrainTimeout   time.Duration
 	BackoffBase    time.Duration
 	BackoffMax     time.Duration
+	// Target health probe while connected (defaults: every 30s, 5s timeout, 3 consecutive failures
+	// disconnect from the relay until the target answers again; set HealthInterval < 0 to disable).
+	HealthInterval time.Duration
+	HealthTimeout  time.Duration
+	HealthFailures int
 	Client         *http.Client
 	Status         func(event string, fields map[string]any)
 	// Offers holds the models each hosted listing offers, as the site says (refreshed while hosting).
@@ -641,6 +646,43 @@ func rentEMXRunningModels(cfg rentHostConfig) (models []string, isEMX, transient
 // errRelayDrain asks for a prompt reconnect after the relay drained us.
 var errRelayDrain = errors.New("relay is draining connections")
 
+// errTargetUnhealthy disconnects from the relay until the local model server answers again.
+var errTargetUnhealthy = errors.New("target model server is unreachable")
+
+// probeRentTarget checks whether the local OpenAI-compatible target is accepting HTTP requests.
+func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
+	if strings.TrimSpace(cfg.Target) == "" {
+		return nil
+	}
+	timeout := cfg.HealthTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(cfg.Target, "/")+"/v1/models", nil)
+	if err != nil {
+		return err
+	}
+	if cfg.TargetKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.TargetKey)
+	}
+	client := cfg.Client
+	if client == nil {
+		client = &http.Client{}
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	_ = res.Body.Close()
+	if res.StatusCode >= 200 && res.StatusCode < 400 || res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed {
+		return nil
+	}
+	return fmt.Errorf("HTTP %d from %s/v1/models", res.StatusCode, strings.TrimRight(cfg.Target, "/"))
+}
+
 // runRentHost keeps the agent connected until ctx is cancelled (then drains)
 // or the relay refuses it for good (a terminal cliError).
 func runRentHost(ctx context.Context, cfg rentHostConfig) error {
@@ -653,6 +695,15 @@ func runRentHost(ctx context.Context, cfg rentHostConfig) error {
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 2 * time.Minute
 	}
+	if cfg.HealthInterval == 0 {
+		cfg.HealthInterval = 30 * time.Second
+	}
+	if cfg.HealthTimeout <= 0 {
+		cfg.HealthTimeout = 5 * time.Second
+	}
+	if cfg.HealthFailures <= 0 {
+		cfg.HealthFailures = 3
+	}
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{}
 	}
@@ -660,7 +711,28 @@ func runRentHost(ctx context.Context, cfg rentHostConfig) error {
 		cfg.Status = func(string, map[string]any) {}
 	}
 	attempt := 0
+	waitTarget := false
 	for {
+		if waitTarget && cfg.HealthInterval > 0 && strings.TrimSpace(cfg.Target) != "" {
+			if err := probeRentTarget(ctx, cfg); err != nil {
+				if ctx.Err() != nil {
+					cfg.Status("rent_host_stopped", nil)
+					return nil
+				}
+				delay := rentBackoff(cfg.BackoffBase, cfg.BackoffMax, attempt)
+				attempt++
+				cfg.Status("rent_host_waiting_for_target", map[string]any{"target": cfg.Target, "reason": err.Error(), "retryInSeconds": roundMetric(delay.Seconds())})
+				select {
+				case <-ctx.Done():
+					cfg.Status("rent_host_stopped", nil)
+					return nil
+				case <-time.After(delay):
+				}
+				continue
+			}
+			waitTarget = false
+			attempt = 0
+		}
 		connected, err := rentHostSession(ctx, cfg)
 		if ctx.Err() != nil {
 			cfg.Status("rent_host_stopped", nil)
@@ -672,6 +744,9 @@ func runRentHost(ctx context.Context, cfg rentHostConfig) error {
 		}
 		if connected {
 			attempt = 0
+		}
+		if errors.Is(err, errTargetUnhealthy) {
+			waitTarget = true
 		}
 		delay := rentBackoff(cfg.BackoffBase, cfg.BackoffMax, attempt)
 		if errors.Is(err, errRelayDrain) {
@@ -842,6 +917,31 @@ func rentHostSession(ctx context.Context, cfg rentHostConfig) (connected bool, e
 		}
 	}()
 
+	if cfg.HealthInterval > 0 && strings.TrimSpace(cfg.Target) != "" {
+		failuresLimit := max(cfg.HealthFailures, 1)
+		go func() {
+			probeTicker := time.NewTicker(cfg.HealthInterval)
+			defer probeTicker.Stop()
+			failures := 0
+			for {
+				select {
+				case <-sessionDone:
+					return
+				case <-probeTicker.C:
+					if err := probeRentTarget(ctx, cfg); err != nil {
+						failures++
+						if failures >= failuresLimit {
+							emit(event{kind: "target_unhealthy", notice: relayproto.Notice{Reason: err.Error()}})
+							return
+						}
+					} else {
+						failures = 0
+					}
+				}
+			}
+		}()
+	}
+
 	ticker := time.NewTicker(heartbeat)
 	defer ticker.Stop()
 	var drainDeadline <-chan time.Time
@@ -878,6 +978,10 @@ func rentHostSession(ctx context.Context, cfg rentHostConfig) (connected bool, e
 			return finishDrain()
 		case ev := <-events:
 			switch ev.kind {
+			case "target_unhealthy":
+				cfg.Status("rent_host_target_unhealthy", map[string]any{"target": cfg.Target, "reason": ev.notice.Reason})
+				_ = control.Write(relayproto.Notice{Type: relayproto.TypeDrain, Reason: "target server unreachable"}, 5*time.Second)
+				return true, fmt.Errorf("%w: %s", errTargetUnhealthy, ev.notice.Reason)
 			case relayproto.TypeDrain:
 				startDrain(firstNonEmpty(ev.notice.Reason, "relay"))
 			case relayproto.TypeRevoked, relayproto.TypeError:

@@ -1230,3 +1230,41 @@ func TestRentListMineShowsWeightsChecks(t *testing.T) {
 		}
 	}
 }
+
+// When the local model server stops answering health probes, the host disconnects from the relay
+// (so the site marks it offline instead of online) and reconnects automatically once the target recovers.
+func TestRentHostDisconnectsWhenTargetUnhealthyAndReconnectsOnRecovery(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+	f := newRentFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			http.Error(w, "backend crashed", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"`+rentTestModel+`"}]}`)
+	}))
+	cfg := f.hostConfig()
+	cfg.HealthInterval = 20 * time.Millisecond
+	cfg.HealthTimeout = 200 * time.Millisecond
+	cfg.HealthFailures = 2
+	cfg.BackoffBase = 20 * time.Millisecond
+	cfg.BackoffMax = 50 * time.Millisecond
+	f.startHost(cfg)
+
+	f.waitAgents(rentTestListing, 1)
+
+	// Crash the target: the host should disconnect from the relay so agents drops to 0.
+	healthy.Store(false)
+	f.waitAgents(rentTestListing, 0)
+
+	// Stay down briefly and verify it stays disconnected instead of flapping online.
+	time.Sleep(80 * time.Millisecond)
+	if agents, _ := f.agents(rentTestListing); agents != 0 {
+		t.Fatalf("expected 0 agents while target is unhealthy, got %d", agents)
+	}
+
+	// Bring the target back: the host should automatically reconnect to the relay.
+	healthy.Store(true)
+	f.waitAgents(rentTestListing, 1)
+}
