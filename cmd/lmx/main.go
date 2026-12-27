@@ -1061,6 +1061,7 @@ func handleAuthLogin(args cliArgs) error {
 	deviceCode := stringValue(obj["deviceCode"])
 	userCode := stringValue(obj["userCode"])
 	verificationURI := stringValue(obj["verificationUri"])
+	verificationURIComplete := stringValue(obj["verificationUriComplete"])
 	if verificationURI == "" {
 		verificationURI = base + "/auth/device"
 	}
@@ -1068,9 +1069,17 @@ func handleAuthLogin(args cliArgs) error {
 		return cliError{"auth_device_code_invalid", "Device authorization response did not include deviceCode and userCode.", nil, parsed}
 	}
 
-	printStatus(args, "auth_device_code", map[string]any{"verificationUri": verificationURI, "userCode": userCode})
+	openURL := verificationURI
+	if verificationURIComplete != "" {
+		openURL = verificationURIComplete
+	}
+	statusFields := map[string]any{"verificationUri": verificationURI, "userCode": userCode}
+	if verificationURIComplete != "" {
+		statusFields["verificationUriComplete"] = verificationURIComplete
+	}
+	printStatus(args, "auth_device_code", statusFields)
 	if !hasFlag(args, "no-browser") {
-		openBrowser(verificationURI)
+		openBrowser(openURL)
 	}
 
 	pollInterval, err := authDurationOption(args, "auth-poll-interval", 5*time.Second)
@@ -1088,15 +1097,23 @@ func handleAuthLogin(args cliArgs) error {
 	for {
 		token, err := fetchJSON("POST", base+"/api/auth/device/token", "", map[string]any{"deviceCode": deviceCode})
 		if err != nil {
-			if code := authResponseError(err); code == "authorization_pending" {
+			switch code := authResponseError(err); code {
+			case "authorization_pending":
 				if humanOutput(args) {
 					fmt.Print(".")
 				}
-			} else if code == "expired_token" {
+			case "slow_down":
+				pollInterval = min(pollInterval+5*time.Second, 30*time.Second)
+				if humanOutput(args) {
+					fmt.Print(".")
+				}
+			case "expired_token":
 				return cliError{"auth_device_expired", "Device authorization expired before approval.", []string{"Run lmx auth login to request a new code."}, nil}
-			} else if code == "key_limit_exceeded" {
+			case "access_denied":
+				return cliError{"auth_device_error", "Device authorization was denied in the browser.", []string{"Run lmx auth login to try again."}, nil}
+			case "key_limit_exceeded":
 				return authKeyLimitError()
-			} else {
+			default:
 				return err
 			}
 		} else {
@@ -1107,7 +1124,13 @@ func handleAuthLogin(args cliArgs) error {
 				if key == "" {
 					return cliError{"auth_device_token_invalid", "Device token response did not include an API key.", nil, token}
 				}
-				cfg := map[string]any{"apiKey": key, "authProvider": "device", "authSavedAt": time.Now().UTC().Format(time.RFC3339)}
+				cfg := loadConfig()
+				if cfg == nil {
+					cfg = map[string]any{}
+				}
+				cfg["apiKey"] = key
+				cfg["authProvider"] = "device"
+				cfg["authSavedAt"] = time.Now().UTC().Format(time.RFC3339)
 				if err := saveConfig(cfg); err != nil {
 					return err
 				}
@@ -1120,8 +1143,15 @@ func handleAuthLogin(args cliArgs) error {
 				if humanOutput(args) {
 					fmt.Print(".")
 				}
+			case "slow_down":
+				pollInterval = min(pollInterval+5*time.Second, 30*time.Second)
+				if humanOutput(args) {
+					fmt.Print(".")
+				}
 			case "expired_token":
 				return cliError{"auth_device_expired", "Device authorization expired before approval.", []string{"Run lmx auth login to request a new code."}, nil}
+			case "access_denied":
+				return cliError{"auth_device_error", "Device authorization was denied in the browser.", []string{"Run lmx auth login to try again."}, nil}
 			case "key_limit_exceeded":
 				return authKeyLimitError()
 			default:

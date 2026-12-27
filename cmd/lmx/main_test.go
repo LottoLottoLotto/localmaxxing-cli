@@ -3324,6 +3324,77 @@ func TestAuthLoginMapsKeyLimitHTTPError(t *testing.T) {
 	requireCliErrorCode(t, err, "auth_key_limit")
 }
 
+func TestAuthLoginHandlesSlowDownAccessDeniedAndMergesConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("LMX_API_KEY", "")
+	if err := saveConfig(map[string]any{"customSetting": "keep-me"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"deviceCode":              "device-secret",
+				"userCode":                "LMXR-7K42",
+				"verificationUri":         "http://example.test/auth/device",
+				"verificationUriComplete": "http://example.test/auth/device?code=LMXR-7K42",
+			})
+		case "/api/auth/device/token":
+			calls++
+			if calls == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "slow_down"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": "bhk_0123456789abcdef0123456789abcdef01234567"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	if err := runWithArgs(cliArgs{
+		positional: []string{"auth", "login"},
+		opts:       map[string]string{"api-url": server.URL, "auth-poll-interval": "1s", "auth-timeout": "10s"},
+		flags:      map[string]bool{"no-browser": true, "quiet": true},
+	}); err != nil {
+		t.Fatalf("auth login after slow_down failed: %v", err)
+	}
+	cfg := loadConfig()
+	if cfg["customSetting"] != "keep-me" {
+		t.Fatalf("expected existing config key to be preserved, got %#v", cfg)
+	}
+	if cfg["apiKey"] != "bhk_0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("unexpected apiKey: %#v", cfg["apiKey"])
+	}
+
+	deniedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"deviceCode":      "device-denied",
+				"userCode":        "LMXR-9999",
+				"verificationUri": "http://example.test/auth/device",
+			})
+		case "/api/auth/device/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "access_denied"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer deniedServer.Close()
+
+	err := runWithArgs(cliArgs{
+		positional: []string{"auth", "login"},
+		opts:       map[string]string{"api-url": deniedServer.URL, "auth-timeout": "2s"},
+		flags:      map[string]bool{"no-browser": true, "quiet": true},
+	})
+	requireCliErrorCode(t, err, "auth_device_error")
+}
+
 func TestAuthKeyManagementCommandsUseExistingAPIKey(t *testing.T) {
 	t.Setenv("LMX_API_KEY", "bhk_test")
 	seen := map[string]bool{}
