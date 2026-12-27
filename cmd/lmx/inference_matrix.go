@@ -487,6 +487,7 @@ var matrixGridOptions = []struct {
 }{
 	{lmx: "duration-seconds", bench: "--duration", minimum: 1},
 	{lmx: "warmup-seconds", bench: "--decode-warmup-seconds", minimum: 0},
+	{lmx: "cell-warmup-timeout-seconds", bench: "--cell-warmup-timeout-seconds", minimum: 0},
 	{lmx: "run-burst", bench: "--run-burst", boolean: true},
 	{lmx: "burst-requests", bench: "--burst-requests-per-concurrency", minimum: 1},
 	{lmx: "request-count", bench: "--request-count", minimum: 1},
@@ -500,7 +501,7 @@ var matrixGridOptions = []struct {
 var matrixBenchOwnedFlags = map[string]string{
 	"contexts": "--contexts", "max-tokens": "--max-tokens", "concurrency": "--concurrency",
 	"prefill-contexts": "--prefill-contexts", "duration": "--duration-seconds",
-	"decode-warmup-seconds": "--warmup-seconds", "run-burst": "--run-burst",
+	"decode-warmup-seconds": "--warmup-seconds", "cell-warmup-timeout-seconds": "--cell-warmup-timeout-seconds", "run-burst": "--run-burst",
 	"burst-requests-per-concurrency": "--burst-requests", "request-count": "--request-count",
 	"skip-prefill": "--skip-prefill", "standalone-prefill": "--standalone-prefill",
 	"prefill-duration": "--prefill-duration-seconds",

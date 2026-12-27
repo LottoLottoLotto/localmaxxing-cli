@@ -12691,6 +12691,8 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --prefill-contexts <list> speed-test matrix: extra prefill-only context lengths (e.g. 8k,64k)
   --duration-seconds <n>   speed-test matrix: seconds per decode cell (default: 30)
   --warmup-seconds <n>     speed-test matrix: one-request decode warmup before measuring, 0 to skip (default: 3)
+  --cell-warmup-timeout-seconds <n>
+                           speed-test matrix: per-cell readiness warmup timeout in seconds, 0 for auto by context (default: 0)
   --run-burst              speed-test matrix: also measure a short burst grid after sustained decode
   --burst-requests <n>     speed-test matrix --run-burst: burst requests per concurrency level (default: 5)
   --request-count <n>      speed-test matrix: burst-only mode, exactly n requests per cell instead of timed decode
@@ -12867,7 +12869,7 @@ var commandDescriptions = map[string]string{
 	"skill install":           "Write the bundled skill files into a skills directory (default .claude/skills).",
 	"model":                   "List, show, download, load and unload local models; search or resolve HuggingFace model IDs.",
 	"gateway":                 "Run the emx gateway: one OpenAI/Anthropic-compatible endpoint that routes requests to every loaded model by name.",
-	"rent":                    "Rent out local inference (host: one free listing on a free account, paid ones with Pro) or use a rented listing locally (connect, needs credits).",
+	"rent":                    "Rent out local inference (host: one free or paid listing on a free account, more with Pro) or use a rented listing locally (connect, needs credits).",
 	"rent host":               "Serve your listings from this machine through the LocalMaxxing relay over one outbound connection.",
 	"rent connect":            "Expose a rented listing as a local OpenAI-compatible base URL using your API key.",
 	"rent list":               "List public rental listings, or your own with --mine.",

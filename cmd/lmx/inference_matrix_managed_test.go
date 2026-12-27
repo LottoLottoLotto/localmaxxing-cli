@@ -575,9 +575,9 @@ func TestResolveMatrixBenchPlanGridOptions(t *testing.T) {
 	}
 	custom, err := plan(map[string]string{
 		"contexts": "0,3000,8k", "concurrency": "1,3,6", "prefill-contexts": "2k,12k", "duration-seconds": "10",
-		"warmup-seconds": "0", "burst-requests": "4", "prefill-duration-seconds": "5",
+		"warmup-seconds": "0", "cell-warmup-timeout-seconds": "300", "burst-requests": "4", "prefill-duration-seconds": "5",
 	}, "run-burst", "standalone-prefill")
-	want := "--concurrency 1,3,6 --prefill-contexts 2k,12k --duration 10 --decode-warmup-seconds 0 --run-burst --burst-requests-per-concurrency 4 --standalone-prefill --prefill-duration 5"
+	want := "--concurrency 1,3,6 --prefill-contexts 2k,12k --duration 10 --decode-warmup-seconds 0 --cell-warmup-timeout-seconds 300 --run-burst --burst-requests-per-concurrency 4 --standalone-prefill --prefill-duration 5"
 	if err != nil || strings.Join(custom.BenchArgs, " ") != want || joinMatrixContexts(custom.Contexts) != "0,3000,8k" {
 		t.Fatalf("custom = %q %v", strings.Join(custom.BenchArgs, " "), err)
 	}
