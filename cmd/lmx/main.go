@@ -6996,16 +6996,22 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 		out["tokSTotal"] = roundMetric(meanOf(totalValues))
 	}
 	if ef := asObject(out["engineFlags"]); ef != nil {
-		ef["canonicalPromptId"] = "spectrum"
+		efCopy := make(map[string]any, len(ef)+4)
+		for k, v := range ef {
+			efCopy[k] = v
+		}
+		efCopy["canonicalPromptId"] = "spectrum"
+		efCopy["promptSource"] = "canonical:spectrum"
 		if specCount > 0 {
 			avgDraft := math.Round(specDraftSum / float64(specCount))
 			avgAccepted := math.Round(specAcceptedSum / float64(specCount))
-			ef["specDraftTokens"] = avgDraft
-			ef["specAcceptedTokens"] = avgAccepted
+			efCopy["specDraftTokens"] = avgDraft
+			efCopy["specAcceptedTokens"] = avgAccepted
 			if avgDraft > 0 {
-				ef["specAcceptanceRate"] = roundMetric(avgAccepted / avgDraft)
+				efCopy["specAcceptanceRate"] = roundMetric(avgAccepted / avgDraft)
 			}
 		}
+		out["engineFlags"] = efCopy
 	}
 	printStatus(args, "spectrum_complete", map[string]any{
 		"categories": len(entries),
@@ -7015,17 +7021,15 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 	return out, nil
 }
 
-func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
-	if isSpectrumPromptFlag(opt(args, "canonical-prompt")) {
-		return runRemoteSpectrum(args, func(sub cliArgs) (map[string]any, error) {
-			return measureOpenAIEndpoint(sub, hfID)
-		})
-	}
-	baseURL, err := requireOpt(args, "base-url")
-	if err != nil {
-		return nil, err
-	}
-	baseURL = openAIBaseURL(baseURL)
+type remoteEndpointDiscovery struct {
+	servedModel            string
+	servedModelSource      string
+	servedModelInfo        map[string]any
+	quantizationResolution map[string]any
+	modelResolution        map[string]any
+}
+
+func discoverOpenAIEndpoint(args cliArgs, baseURL, hfID string) *remoteEndpointDiscovery {
 	servedModel := firstNonEmpty(opt(args, "served-model"), opt(args, "model-name"))
 	servedModelSource := "explicit"
 	var servedModelInfo map[string]any
@@ -7044,6 +7048,54 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	} else if _, info, err := detectServedModel(baseURL, modelAPIKey(args), servedModel); err == nil {
 		servedModelInfo = info
 	}
+	quantizationResolution := remoteQuantizationResolution(args, baseURL, modelAPIKey(args), opt(args, "quantization"), servedModelInfo)
+	modelResolution := remoteModelResolution(args, servedModel, servedModelSource, hfID, stringValue(quantizationResolution["modelPath"]))
+	return &remoteEndpointDiscovery{
+		servedModel:            servedModel,
+		servedModelSource:      servedModelSource,
+		servedModelInfo:        servedModelInfo,
+		quantizationResolution: quantizationResolution,
+		modelResolution:        modelResolution,
+	}
+}
+
+func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
+	if isSpectrumPromptFlag(opt(args, "canonical-prompt")) {
+		baseURL, err := requireOpt(args, "base-url")
+		if err != nil {
+			return nil, err
+		}
+		discovery := discoverOpenAIEndpoint(args, openAIBaseURL(baseURL), hfID)
+		return runRemoteSpectrum(args, func(sub cliArgs) (map[string]any, error) {
+			return measureOpenAIEndpointWithDiscovery(sub, hfID, discovery)
+		})
+	}
+	return measureOpenAIEndpointWithDiscovery(args, hfID, nil)
+}
+
+func measureOpenAIEndpointWithDiscovery(args cliArgs, hfID string, pre *remoteEndpointDiscovery) (map[string]any, error) {
+	baseURL, err := requireOpt(args, "base-url")
+	if err != nil {
+		return nil, err
+	}
+	baseURL = openAIBaseURL(baseURL)
+	var servedModel, servedModelSource string
+	var servedModelInfo, quantizationResolution, modelResolution map[string]any
+	if pre != nil {
+		servedModel = pre.servedModel
+		servedModelSource = pre.servedModelSource
+		servedModelInfo = pre.servedModelInfo
+		quantizationResolution = pre.quantizationResolution
+		modelResolution = pre.modelResolution
+	} else {
+		d := discoverOpenAIEndpoint(args, baseURL, hfID)
+		servedModel = d.servedModel
+		servedModelSource = d.servedModelSource
+		servedModelInfo = d.servedModelInfo
+		quantizationResolution = d.quantizationResolution
+		modelResolution = d.modelResolution
+	}
+	_ = servedModelInfo
 	prompt, promptSource, err := remoteSpeedTestPrompt(args)
 	if err != nil {
 		return nil, err
@@ -7091,8 +7143,6 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	if stream {
 		body["stream_options"] = map[string]any{"include_usage": true}
 	}
-	quantizationResolution := remoteQuantizationResolution(args, baseURL, modelAPIKey(args), opt(args, "quantization"), servedModelInfo)
-	modelResolution := remoteModelResolution(args, servedModel, servedModelSource, hfID, stringValue(quantizationResolution["modelPath"]))
 	timeout, err := endpointTimeout(args)
 	if err != nil {
 		return nil, err

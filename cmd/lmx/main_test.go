@@ -4124,3 +4124,71 @@ func TestMeasureOllamaEndpointCacheBustsEachRequest(t *testing.T) {
 		t.Fatalf("prefixCacheBust = %v, want leading_nonce_per_request", flags["prefixCacheBust"])
 	}
 }
+
+func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t *testing.T) {
+	var mu sync.Mutex
+	var modelsHits, propsHits, chatHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.URL.Path {
+		case "/v1/models":
+			modelsHits++
+		case "/props":
+			propsHits++
+		case "/v1/chat/completions":
+			chatHits++
+		}
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model","max_model_len":8192}]}`))
+		case "/props":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":8192}}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":256},\"timings\":{\"predicted_per_second\":80.0,\"prompt_per_second\":1000.0}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	args := cliArgs{
+		opts: map[string]string{
+			"base-url":         srv.URL,
+			"canonical-prompt": "all",
+			"warmup":           "0",
+			"iterations":       "1",
+			"quantization":     "Q4_0",
+		},
+		flags: map[string]bool{},
+	}
+	metrics, err := measureOpenAIEndpoint(args, "org/test-model")
+	if err != nil {
+		t.Fatalf("measureOpenAIEndpoint spectrum: %v", err)
+	}
+	if modelsHits != 1 {
+		t.Fatalf("/v1/models hits = %d, want 1 (deduplicated across 5 categories)", modelsHits)
+	}
+	if propsHits != 1 {
+		t.Fatalf("/props hits = %d, want 1 (deduplicated across 5 categories)", propsHits)
+	}
+	if chatHits != 5 {
+		t.Fatalf("/v1/chat/completions hits = %d, want 5", chatHits)
+	}
+	flags := asObject(metrics["engineFlags"])
+	if flags["canonicalPromptId"] != "spectrum" {
+		t.Fatalf("canonicalPromptId = %v, want spectrum", flags["canonicalPromptId"])
+	}
+	if flags["promptSource"] != "canonical:spectrum" {
+		t.Fatalf("promptSource = %v, want canonical:spectrum", flags["promptSource"])
+	}
+	spectrum, ok := metrics["promptSpectrum"].([]any)
+	if !ok || len(spectrum) != 5 {
+		t.Fatalf("promptSpectrum len = %d, want 5", len(spectrum))
+	}
+}
