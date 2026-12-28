@@ -723,6 +723,89 @@ func TestCanonicalPromptRejectsOtherPromptOptions(t *testing.T) {
 	}
 }
 
+func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
+	delays := []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond, 20 * time.Millisecond, 25 * time.Millisecond}
+	var callIdx int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"served-model","quantization":"fp16","max_model_len":32768}]}`)
+		case "/v1/chat/completions":
+			idx := callIdx
+			if idx >= len(delays) {
+				idx = len(delays) - 1
+			}
+			callIdx++
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"generated text "}}]}`)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(delays[idx])
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"for category"}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":300}}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	args := cliArgs{
+		opts: map[string]string{
+			"base-url":         server.URL,
+			"api-url":          "http://127.0.0.1:1", // offline fallback to embedded 5 prompts
+			"canonical-prompt": "all",
+			"warmup":           "0",
+			"iterations":       "1",
+			"max-tokens":       "300",
+		},
+		flags: map[string]bool{"quiet": true},
+	}
+	metrics, err := measureOpenAIEndpoint(args, "Qwen/Qwen3-8B")
+	if err != nil {
+		t.Fatalf("measureOpenAIEndpoint spectrum: %v", err)
+	}
+	spectrum := anySlice(metrics["promptSpectrum"])
+	if len(spectrum) != 5 {
+		t.Fatalf("promptSpectrum length = %d, want 5", len(spectrum))
+	}
+	seen := map[string]bool{}
+	var catSpeeds []float64
+	for _, raw := range spectrum {
+		entry := asObject(raw)
+		cat := stringValue(entry["category"])
+		seen[cat] = true
+		if s := numberField(entry, "tokSOut"); s <= 0 {
+			t.Fatalf("category %q tokSOut = %v, want > 0", cat, s)
+		} else {
+			catSpeeds = append(catSpeeds, s)
+		}
+		if len(stringValue(entry["promptSha256"])) != 64 {
+			t.Fatalf("category %q missing 64-char promptSha256", cat)
+		}
+		if stringValue(entry["outputSample"]) == "" {
+			t.Fatalf("category %q missing outputSample", cat)
+		}
+	}
+	for _, wantCat := range []string{"prose", "code", "reasoning", "json", "summarize"} {
+		if !seen[wantCat] {
+			t.Fatalf("missing category %q in promptSpectrum", wantCat)
+		}
+	}
+	wantMean := roundMetric(meanOf(catSpeeds))
+	wantMedian := roundMetric(medianOf(catSpeeds))
+	if got := numberField(metrics, "tokSOutMean"); math.Abs(got-wantMean) > 0.2 {
+		t.Fatalf("tokSOutMean = %v, want ~%v", got, wantMean)
+	}
+	if got := numberField(metrics, "tokSOutMedian"); math.Abs(got-wantMedian) > 0.2 {
+		t.Fatalf("tokSOutMedian = %v, want ~%v", got, wantMedian)
+	}
+	if got := numberField(metrics, "tokSOut"); got != numberField(metrics, "tokSOutMean") {
+		t.Fatalf("tokSOut = %v, want tokSOutMean %v", got, numberField(metrics, "tokSOutMean"))
+	}
+}
+
 func TestRemoteBenchmarkPayloadSubmitsObservedRunShape(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

@@ -5638,7 +5638,7 @@ func toBenchmarkSubmit(payload map[string]any) map[string]any {
 		"contextLength", "batchSize",
 		"ttftMs", "tokSOut", "tokSPrefill", "tokSTotal",
 		"peakVramGb", "gpuPowerWatts", "hardwareCost", "prefillTokens", "notes",
-		"promptSha256", "promptSample", "outputSha256", "outputSample", "engineTimingsRaw", "submittedWith",
+		"promptSha256", "promptSample", "outputSha256", "outputSample", "engineTimingsRaw", "promptSpectrum", "tokSOutMean", "tokSOutMedian", "submittedWith",
 	} {
 		if v, ok := payload[key]; ok && (submitValuePresent(v) || (v != nil && (key == "promptTokens" || key == "outputTokens" || key == "prefillTokens"))) {
 			out[key] = v
@@ -6840,7 +6840,187 @@ func cacheBustedRemoteSpeedTestBody(base map[string]any, prompt string) (map[str
 	return body, requestPrompt
 }
 
+func meanOf(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sum := 0.0
+	for _, v := range values {
+		sum += v
+	}
+	return sum / float64(len(values))
+}
+
+func cloneCLIArgsWithOpt(args cliArgs, overrides map[string]string) cliArgs {
+	opts := make(map[string]string, len(args.opts)+len(overrides))
+	for k, v := range args.opts {
+		opts[k] = v
+	}
+	for k, v := range overrides {
+		opts[k] = v
+	}
+	flags := make(map[string]bool, len(args.flags))
+	for k, v := range args.flags {
+		flags[k] = v
+	}
+	provided := make(map[string]bool, len(args.provided)+len(overrides))
+	for k, v := range args.provided {
+		provided[k] = v
+	}
+	for k := range overrides {
+		provided[k] = true
+	}
+	cloned := args
+	cloned.opts = opts
+	cloned.flags = flags
+	cloned.provided = provided
+	return cloned
+}
+
+func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, error)) (map[string]any, error) {
+	if opt(args, "prompt") != "" || opt(args, "prompt-file") != "" || opt(args, "prompt-tokens") != "" {
+		return nil, cliError{"invalid_option", "--canonical-prompt cannot be combined with --prompt, --prompt-file, or --prompt-tokens", []string{"Verified spectrum runs use the 5 canonical prompts unchanged; drop the other prompt options."}, nil}
+	}
+	prompts := resolveCanonicalSpectrum(args)
+	entries := make([]any, 0, len(prompts))
+	tokSValues := make([]float64, 0, len(prompts))
+	prefillValues := make([]float64, 0, len(prompts))
+	ttftValues := make([]float64, 0, len(prompts))
+	totalValues := make([]float64, 0, len(prompts))
+	promptTokenValues := make([]float64, 0, len(prompts))
+	outputTokenValues := make([]float64, 0, len(prompts))
+	specDraftSum := 0.0
+	specAcceptedSum := 0.0
+	specCount := 0
+
+	var baseMetrics map[string]any
+	for idx, p := range prompts {
+		overrides := map[string]string{"canonical-prompt": p.ID}
+		if idx > 0 {
+			overrides["warmup"] = "0"
+		}
+		printStatus(args, "spectrum_category_start", map[string]any{"index": idx + 1, "total": len(prompts), "id": p.ID, "category": p.Category})
+		m, err := measure(cloneCLIArgsWithOpt(args, overrides))
+		if err != nil {
+			return nil, err
+		}
+		if baseMetrics == nil {
+			baseMetrics = m
+		}
+		tokS := numberField(m, "tokSOut")
+		if tokS > 0 {
+			tokSValues = append(tokSValues, tokS)
+		}
+		if v := numberField(m, "tokSPrefill"); v > 0 {
+			prefillValues = append(prefillValues, v)
+		}
+		if v := numberField(m, "ttftMs"); v > 0 {
+			ttftValues = append(ttftValues, v)
+		}
+		if v := numberField(m, "tokSTotal"); v > 0 {
+			totalValues = append(totalValues, v)
+		}
+		pt := numberField(m, "promptTokens")
+		ot := numberField(m, "outputTokens")
+		promptTokenValues = append(promptTokenValues, pt)
+		outputTokenValues = append(outputTokenValues, ot)
+
+		entry := map[string]any{
+			"promptId":     p.ID,
+			"category":     p.Category,
+			"label":        firstNonEmpty(p.ShortLabel, p.Category),
+			"promptSha256": sha256Hex(p.Text),
+			"promptTokens": int(math.Round(pt)),
+			"outputTokens": int(math.Round(ot)),
+			"tokSOut":      roundMetric(tokS),
+		}
+		if v := numberField(m, "tokSPrefill"); v > 0 {
+			entry["tokSPrefill"] = roundMetric(v)
+		}
+		if v := numberField(m, "ttftMs"); v > 0 {
+			entry["ttftMs"] = roundMetric(v)
+		}
+		if v := stringValue(m["outputSha256"]); v != "" {
+			entry["outputSha256"] = v
+		}
+		if v := stringValue(m["outputSample"]); v != "" {
+			entry["outputSample"] = v
+		}
+		if raw := asObject(m["engineTimingsRaw"]); raw != nil {
+			entry["engineTimingsRaw"] = raw
+		}
+		if ef := asObject(m["engineFlags"]); ef != nil {
+			if drafted := numberField(ef, "specDraftTokens"); drafted > 0 || ef["specDraftTokens"] != nil {
+				accepted := numberField(ef, "specAcceptedTokens")
+				entry["specDraftTokens"] = int(math.Round(drafted))
+				entry["specAcceptedTokens"] = int(math.Round(accepted))
+				specDraftSum += drafted
+				specAcceptedSum += accepted
+				specCount++
+			}
+			if meanLen := numberField(ef, "specMeanAcceptedLength"); meanLen >= 1 {
+				entry["specMeanAcceptedLength"] = roundMetric(meanLen)
+			}
+		}
+		entries = append(entries, entry)
+		printStatus(args, "spectrum_category_complete", map[string]any{
+			"category":     p.Category,
+			"id":           p.ID,
+			"tokSOut":      roundMetric(tokS),
+			"outputTokens": int(math.Round(ot)),
+		})
+	}
+
+	if baseMetrics == nil || len(tokSValues) == 0 {
+		return nil, cliError{"spectrum_failed", "No prompt spectrum categories produced a valid tok/s measurement.", nil, nil}
+	}
+	meanTokS := meanOf(tokSValues)
+	medianTokS := medianOf(tokSValues)
+	out := make(map[string]any, len(baseMetrics)+4)
+	for k, v := range baseMetrics {
+		out[k] = v
+	}
+	out["tokSOut"] = roundMetric(meanTokS)
+	out["tokSOutMean"] = roundMetric(meanTokS)
+	out["tokSOutMedian"] = roundMetric(medianTokS)
+	out["promptSpectrum"] = entries
+	out["promptTokens"] = math.Round(meanOf(promptTokenValues))
+	out["outputTokens"] = math.Round(meanOf(outputTokenValues))
+	if len(prefillValues) > 0 {
+		out["tokSPrefill"] = roundMetric(medianOf(prefillValues))
+	}
+	if len(ttftValues) > 0 {
+		out["ttftMs"] = roundMetric(medianOf(ttftValues))
+	}
+	if len(totalValues) > 0 {
+		out["tokSTotal"] = roundMetric(meanOf(totalValues))
+	}
+	if ef := asObject(out["engineFlags"]); ef != nil {
+		ef["canonicalPromptId"] = "spectrum"
+		if specCount > 0 {
+			avgDraft := math.Round(specDraftSum / float64(specCount))
+			avgAccepted := math.Round(specAcceptedSum / float64(specCount))
+			ef["specDraftTokens"] = avgDraft
+			ef["specAcceptedTokens"] = avgAccepted
+			if avgDraft > 0 {
+				ef["specAcceptanceRate"] = roundMetric(avgAccepted / avgDraft)
+			}
+		}
+	}
+	printStatus(args, "spectrum_complete", map[string]any{
+		"categories": len(entries),
+		"meanTokS":   roundMetric(meanTokS),
+		"medianTokS": roundMetric(medianTokS),
+	})
+	return out, nil
+}
+
 func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
+	if isSpectrumPromptFlag(opt(args, "canonical-prompt")) {
+		return runRemoteSpectrum(args, func(sub cliArgs) (map[string]any, error) {
+			return measureOpenAIEndpoint(sub, hfID)
+		})
+	}
 	baseURL, err := requireOpt(args, "base-url")
 	if err != nil {
 		return nil, err
@@ -7141,6 +7321,11 @@ func cacheBustedOllamaBody(base map[string]any, prompt string) (map[string]any, 
 }
 
 func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
+	if isSpectrumPromptFlag(opt(args, "canonical-prompt")) {
+		return runRemoteSpectrum(args, func(sub cliArgs) (map[string]any, error) {
+			return measureOllamaEndpoint(sub, hfID)
+		})
+	}
 	baseURL := ollamaBaseURL(args)
 	servedModel := firstNonEmpty(opt(args, "served-model"), opt(args, "model-name"), hfID)
 	prompt, promptSource, err := remoteSpeedTestPrompt(args)
@@ -12716,7 +12901,7 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --model-api-key <key>    Optional bearer token for the model endpoint (or LMX_MODEL_API_KEY, which keeps it off the command line)
   --prompt <text>          Inline prompt for the remote endpoint speed test
   --prompt-file <path>     Read the remote prompt from a file; use - for stdin
-  --canonical-prompt <id>  Measure on a LocalMaxxing canonical prompt (e.g. reasoning-v1) for a Verified run: the prompt text, prompt/output samples and engine timings are captured for server-side verification
+  --canonical-prompt <id>  Measure on LocalMaxxing canonical prompts: use "all" (or "spectrum") to run all 5 categories (prose, code, reasoning, json, summarize) for a Verified run with mean/median tok/s, or a single id/category (e.g. code-v1, prose)
   --max-tokens <n>         Max generated tokens (eval shard default: 0 = no cap, let the model finish)
   --endpoint-timeout-seconds <n> Timeout for remote endpoint speed tests (default: 600)
   --warmup <n>             Untimed warmup requests before remote endpoint measurement (default: 1)
