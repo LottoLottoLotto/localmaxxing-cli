@@ -4191,4 +4191,100 @@ func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t
 	if !ok || len(spectrum) != 5 {
 		t.Fatalf("promptSpectrum len = %d, want 5", len(spectrum))
 	}
+	if flags["maxTokens"] != 1024 {
+		t.Fatalf("spectrum default maxTokens = %v, want 1024", flags["maxTokens"])
+	}
+}
+
+func TestMeasureOpenAIEndpointThinkingModelDefaultsAndToggle(t *testing.T) {
+	var mu sync.Mutex
+	var lastReq map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-think","max_model_len":8192}]}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastReq = body
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking step 1... \"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cluster_id\\\":\\\"lab-1\\\"}\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":420}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Canonical prompt defaults to max_tokens=1024 and captures reasoning_content + content.
+	args := cliArgs{
+		opts:  map[string]string{"base-url": srv.URL, "canonical-prompt": "json", "warmup": "0", "iterations": "1", "quantization": "Q4_0"},
+		flags: map[string]bool{},
+	}
+	metrics, err := measureOpenAIEndpoint(args, "org/qwen3-think")
+	if err != nil {
+		t.Fatalf("measureOpenAIEndpoint canonical: %v", err)
+	}
+	if numberField(lastReq, "max_tokens") != 1024 {
+		t.Fatalf("request max_tokens = %v, want 1024", lastReq["max_tokens"])
+	}
+	if _, hasKwargs := lastReq["chat_template_kwargs"]; hasKwargs {
+		t.Fatalf("unexpected chat_template_kwargs when --thinking omitted: %v", lastReq["chat_template_kwargs"])
+	}
+	outText := stringValue(metrics["outputText"])
+	if !strings.Contains(outText, "thinking step 1") || !strings.Contains(outText, `"cluster_id":"lab-1"`) {
+		t.Fatalf("outputText should capture both reasoning_content and content, got %q", outText)
+	}
+
+	// 2. --no-thinking passes chat_template_kwargs.enable_thinking=false without altering canonical prompt.
+	argsNoThink := cliArgs{
+		opts:  map[string]string{"base-url": srv.URL, "canonical-prompt": "json", "warmup": "0", "iterations": "1", "quantization": "Q4_0"},
+		flags: map[string]bool{"no-thinking": true},
+	}
+	metricsNoThink, err := measureOpenAIEndpoint(argsNoThink, "org/qwen3-think")
+	if err != nil {
+		t.Fatalf("measureOpenAIEndpoint --no-thinking: %v", err)
+	}
+	kwargs := asObject(lastReq["chat_template_kwargs"])
+	if kwargs == nil || kwargs["enable_thinking"] != false {
+		t.Fatalf("chat_template_kwargs = %v, want {enable_thinking: false}", kwargs)
+	}
+	flagsNoThink := asObject(metricsNoThink["engineFlags"])
+	if flagsNoThink["enableThinking"] != false {
+		t.Fatalf("engineFlags.enableThinking = %v, want false", flagsNoThink["enableThinking"])
+	}
+}
+
+func TestMeasureOllamaEndpointThinkingCaptureAndToggle(t *testing.T) {
+	var lastReq map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&lastReq)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"thinking":"step by step reasoning ","response":"final answer","prompt_eval_count":300,"eval_count":400,"prompt_eval_duration":100000000,"eval_duration":200000000,"total_duration":300000000}`))
+	}))
+	defer srv.Close()
+
+	args := cliArgs{
+		opts:  map[string]string{"base-url": srv.URL, "served-model": "qwen3", "canonical-prompt": "prose", "warmup": "0", "iterations": "1", "thinking": "off"},
+		flags: map[string]bool{},
+	}
+	metrics, err := measureOllamaEndpoint(args, "org/qwen3")
+	if err != nil {
+		t.Fatalf("measureOllamaEndpoint: %v", err)
+	}
+	opts := asObject(lastReq["options"])
+	if numberField(opts, "num_predict") != 1024 {
+		t.Fatalf("ollama num_predict = %v, want 1024 for canonical prompt", opts["num_predict"])
+	}
+	if lastReq["think"] != false {
+		t.Fatalf("ollama think = %v, want false", lastReq["think"])
+	}
+	outText := stringValue(metrics["outputText"])
+	if !strings.Contains(outText, "step by step reasoning") || !strings.Contains(outText, "final answer") {
+		t.Fatalf("ollama outputText = %q, want thinking + response", outText)
+	}
 }

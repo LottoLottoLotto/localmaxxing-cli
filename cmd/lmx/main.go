@@ -386,7 +386,7 @@ func isBooleanOption(key string) bool {
 	case "help", "json-status", "dry-run", "quiet", "logout", "no-browser", "start", "default",
 		"submit", "print", "json", "verbose", "yes", "force", "rerun",
 		"include-server-metadata", "enable-prefix-caching", "flash-attn", "no-flash-attn",
-		"no-stream", "missing-only", "all-missing", "keep-images", "native-tools", "oracle",
+		"no-stream", "no-thinking", "missing-only", "all-missing", "keep-images", "native-tools", "oracle",
 		"detach", "detached-child", "follow", "execute", "allow-benchmark-training",
 		"sandbox-use-sudo", "sandbox-relaxed-security", "version", "all", "compact",
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
@@ -7073,6 +7073,41 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	return measureOpenAIEndpointWithDiscovery(args, hfID, nil)
 }
 
+func remoteDefaultMaxTokens(args cliArgs) int {
+	if opt(args, "canonical-prompt") != "" {
+		// Thinking/reasoning models (Qwen3/3.5/4, DeepSeek-R1, etc.) routinely spend
+		// 200-500 tokens inside <think> before emitting the actual JSON/code/prose
+		// answer. 1024 gives them room to complete reasoning + category output while
+		// non-thinking models still stop naturally at EOS.
+		return 1024
+	}
+	return 256
+}
+
+func remoteThinkingOption(args cliArgs) (*bool, error) {
+	if hasFlag(args, "no-thinking") {
+		if raw := strings.TrimSpace(opt(args, "thinking")); raw != "" {
+			return nil, cliError{"invalid_option", "--no-thinking cannot be combined with --thinking", []string{"Use either --no-thinking or --thinking on|off."}, nil}
+		}
+		v := false
+		return &v, nil
+	}
+	raw := strings.ToLower(strings.TrimSpace(opt(args, "thinking")))
+	if raw == "" || raw == "auto" {
+		return nil, nil
+	}
+	switch raw {
+	case "on", "true", "1", "yes":
+		v := true
+		return &v, nil
+	case "off", "false", "0", "no":
+		v := false
+		return &v, nil
+	default:
+		return nil, cliError{"invalid_option", "--thinking must be on, off, or auto", []string{"Pass --thinking on, --thinking off, or --no-thinking."}, nil}
+	}
+}
+
 func measureOpenAIEndpointWithDiscovery(args cliArgs, hfID string, pre *remoteEndpointDiscovery) (map[string]any, error) {
 	baseURL, err := requireOpt(args, "base-url")
 	if err != nil {
@@ -7104,13 +7139,17 @@ func measureOpenAIEndpointWithDiscovery(args cliArgs, hfID string, pre *remoteEn
 	if err != nil {
 		return nil, err
 	}
-	maxTokens := 256
+	maxTokens := remoteDefaultMaxTokens(args)
 	if value := opt(args, "max-tokens"); value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed <= 0 {
 			return nil, cliError{"invalid_option", "--max-tokens must be a positive integer", []string{"Pass --max-tokens <number>."}, nil}
 		}
 		maxTokens = parsed
+	}
+	enableThinking, err := remoteThinkingOption(args)
+	if err != nil {
+		return nil, err
 	}
 	temperature := 0.0
 	if value := opt(args, "temperature"); value != "" {
@@ -7142,6 +7181,9 @@ func measureOpenAIEndpointWithDiscovery(args cliArgs, hfID string, pre *remoteEn
 	}
 	if stream {
 		body["stream_options"] = map[string]any{"include_usage": true}
+	}
+	if enableThinking != nil {
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": *enableThinking}
 	}
 	timeout, err := endpointTimeout(args)
 	if err != nil {
@@ -7295,6 +7337,9 @@ func measureOpenAIEndpointWithDiscovery(args cliArgs, hfID string, pre *remoteEn
 	if id := opt(args, "canonical-prompt"); id != "" {
 		engineFlags["canonicalPromptId"] = id
 	}
+	if enableThinking != nil {
+		engineFlags["enableThinking"] = *enableThinking
+	}
 	// Draft counters are reported per request, like outputTokens (the median request): the server checks
 	// specAcceptedTokens + specDraftTokens / specNumTokens against outputTokens.
 	measured := iterations * concurrency
@@ -7382,13 +7427,17 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxTokens := 256
+	maxTokens := remoteDefaultMaxTokens(args)
 	if value := opt(args, "max-tokens"); value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed <= 0 {
 			return nil, cliError{"invalid_option", "--max-tokens must be a positive integer", []string{"Pass --max-tokens <number>."}, nil}
 		}
 		maxTokens = parsed
+	}
+	enableThinking, err := remoteThinkingOption(args)
+	if err != nil {
+		return nil, err
 	}
 	temperature := 0.0
 	if value := opt(args, "temperature"); value != "" {
@@ -7419,6 +7468,9 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 			"temperature": temperature,
 		},
 	}
+	if enableThinking != nil {
+		body["think"] = *enableThinking
+	}
 	for i := 0; i < warmup; i++ {
 		printStatus(args, "ollama_warmup_request", map[string]any{"index": i + 1, "warmup": warmup})
 		warmupBody, _ := cacheBustedOllamaBody(body, prompt)
@@ -7443,7 +7495,7 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 			return nil, err
 		}
 		lastRequestPrompt = requestPrompt
-		outputText = stringValue(response["response"])
+		outputText = generatedContent(response["thinking"], "", response["response"])
 		promptTokens := firstPositiveNumber(response, "prompt_eval_count", "promptEvalCount")
 		outputTokens := firstPositiveNumber(response, "eval_count", "evalCount")
 		promptSeconds := ollamaDurationSeconds(firstPositiveNumber(response, "prompt_eval_duration", "promptEvalDuration"))
@@ -7493,6 +7545,9 @@ func measureOllamaEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 	engineFlags := map[string]any{"mode": "remote", "baseUrl": baseURL, "servedModel": servedModel, "nativeApi": "ollama_generate", "maxTokens": maxTokens, "timeoutSeconds": int(timeout.Seconds()), "warmup": warmup, "iterations": iterations, "concurrency": 1, "promptSource": promptSource, "promptFile": opt(args, "prompt-file"), "prefixCacheBust": "leading_nonce_per_request"}
 	if id := opt(args, "canonical-prompt"); id != "" {
 		engineFlags["canonicalPromptId"] = id
+	}
+	if enableThinking != nil {
+		engineFlags["enableThinking"] = *enableThinking
 	}
 	metrics := map[string]any{
 		"prompt":       prompt,
@@ -12958,6 +13013,8 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --iterations <n>         Timed remote endpoint measurement iterations; median is reported (default: 3)
   --command-timeout-seconds <n> Timeout for local speed-test commands (default: unlimited)
   --no-stream              Disable streaming for remote endpoint speed tests
+  --thinking <on|off|auto> Toggle reasoning/thinking mode on remote speed tests via chat_template_kwargs / Ollama think (preserves canonical prompt hash)
+  --no-thinking            Shorthand for --thinking off on remote speed tests
   --command <cmd>          Local speed-test command, e.g. llama-bench
   --host <addr>            Local model server host for generated server commands
   --port <n>               Local model server port for generated server/speed-test commands
