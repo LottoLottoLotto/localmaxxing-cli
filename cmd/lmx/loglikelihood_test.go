@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -503,5 +505,63 @@ func TestNormalizeHardwarePayloadAcceptsLegacyGpuNameField(t *testing.T) {
 	}
 	if asObject(slots[0])["count"] != 1 || asObject(slots[1])["count"] != 1 {
 		t.Fatalf("missing GPU slot counts were not defaulted: %#v", slots)
+	}
+}
+
+func TestPromptLogprobsUnsupportedMatchesServerRefusal(t *testing.T) {
+	flare := `completions logprob request returned 400 Bad Request: {"error":{"type":"invalid_request_error","message":"prompt logprobs are not available in this model core; export with --prompt-logprobs"}}`
+	cases := map[string]bool{
+		flare:                                true,
+		"--prompt-logprobs":                  true,
+		"400: prompt_logprobs requires echo": true,
+		"connection refused":                 false,
+		"server did not return aligned echo prompt logprobs": false,
+	}
+	for text, want := range cases {
+		if got := promptLogprobsUnsupported(text); got != want {
+			t.Errorf("promptLogprobsUnsupported(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestRunEvalShardStopsAfterPromptLogprobsRefusal(t *testing.T) {
+	var hits int32
+	refusal := `{"error":{"type":"invalid_request_error","message":"prompt logprobs are not available in this model core; export with --prompt-logprobs"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(refusal))
+	}))
+	defer srv.Close()
+
+	items := make([]map[string]any, 30)
+	for i := range items {
+		items[i] = map[string]any{"question_id": fmt.Sprintf("q%d", i), "input": "A man is sitting on a", "choices": []any{"chair", "wall"}, "gold": "A"}
+	}
+	args := cliArgs{opts: map[string]string{}, flags: map[string]bool{"quiet": true}}
+	results, stats := runEvalShard(args, srv.URL, "m", items, runShardConfig{scoring: "loglikelihood", concurrency: 2})
+	if stats.scored != 0 || stats.errors != len(items) {
+		t.Fatalf("stats = %+v, want scored 0 errors %d", stats, len(items))
+	}
+	if got := atomic.LoadInt32(&hits); got > 2 {
+		t.Fatalf("sent %d completions requests, want at most concurrency (2)", got)
+	}
+	refused, skipped := 0, 0
+	for _, r := range results {
+		if r.questionID == "" {
+			t.Errorf("result %d lost its question_id", r.itemIndex)
+		}
+		if promptLogprobsUnsupported(r.errText) {
+			refused++
+		}
+		if r.errText == promptLogprobsSkipErrText {
+			skipped++
+		}
+	}
+	if refused == 0 || skipped == 0 {
+		t.Fatalf("refused=%d skipped=%d, want both nonzero", refused, skipped)
+	}
+	if got := promptLogprobsRefusal(results); got == "" || !promptLogprobsUnsupported(got) {
+		t.Fatalf("promptLogprobsRefusal(results) = %q, want the server refusal", got)
 	}
 }

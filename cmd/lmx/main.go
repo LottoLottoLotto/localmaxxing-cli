@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -9673,6 +9674,13 @@ func handleEvalShard(dataset string, args cliArgs) error {
 	}
 	hardware := shardHardware
 	if len(submitResults) == 0 {
+		if refusal := promptLogprobsRefusal(results); refusal != "" {
+			return cliError{"loglikelihood_unsupported", "Server core does not expose prompt logprobs, so loglikelihood scoring cannot run: " + refusal, []string{
+				"Export the model core with prompt logprobs (NVIDIA Flare: export with --prompt-logprobs).",
+				"Or point --base-url at a logprob-capable OpenAI-compatible /v1/completions endpoint that echoes prompt token logprobs.",
+				"For debugging only, override with --scoring exact_match (this changes what the score measures).",
+			}, nil}
+		}
 		return cliError{"no_scored_questions", "Every question failed to score, so there is nothing to submit.", []string{"Check that the endpoint is reachable and returns completions.", "Inspect failures with --out results.json."}, nil}
 	}
 	// hfID and modelResolution were fixed before inference so dry-run, coverage,
@@ -9744,11 +9752,22 @@ func runEvalShard(args cliArgs, baseURL, model string, items []map[string]any, c
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	var aborted int32
 	completed := 0
 	worker := func() {
 		defer wg.Done()
 		for idx := range jobs {
-			results[idx] = scoreShardItem(idx, items[idx], cfg, baseURL, model)
+			// A loglikelihood shard on a server whose model core has no prompt
+			// logprobs fails every question with the same 400; stop issuing
+			// requests after the first refusal instead of burning the whole shard.
+			if cfg.scoring == "loglikelihood" && atomic.LoadInt32(&aborted) != 0 {
+				results[idx] = skippedShardItem(idx, items[idx], promptLogprobsSkipErrText)
+			} else {
+				results[idx] = scoreShardItem(idx, items[idx], cfg, baseURL, model)
+				if cfg.scoring == "loglikelihood" && promptLogprobsUnsupported(results[idx].errText) {
+					atomic.StoreInt32(&aborted, 1)
+				}
+			}
 			mu.Lock()
 			completed++
 			done := completed
@@ -11573,6 +11592,44 @@ func scoreCustomEvalItem(scoring string, task, item map[string]any, response, pr
 	default:
 		return 0, artifact, fmt.Errorf("CLI custom evals do not support scoringMethod %q yet", scoring)
 	}
+}
+
+// promptLogprobsSkipErrText marks loglikelihood questions that were not sent
+// after the server refused prompt logprobs, so results.json shows why every
+// question is unscored without pretending each one was attempted.
+const promptLogprobsSkipErrText = "not requested: server core has no prompt logprobs (loglikelihood scoring unavailable)"
+
+// promptLogprobsUnsupported reports whether errText is the server's refusal to
+// return echo prompt logprobs. NVIDIA Flare returns HTTP 400 "prompt logprobs
+// are not available in this model core; export with --prompt-logprobs" when a
+// package was exported without them; other servers use the prompt_logprobs name.
+func promptLogprobsUnsupported(errText string) bool {
+	text := strings.ToLower(errText)
+	return strings.Contains(text, "prompt logprobs are not available") ||
+		strings.Contains(text, "--prompt-logprobs") ||
+		strings.Contains(text, "prompt_logprobs")
+}
+
+// promptLogprobsRefusal returns the first server refusal to expose prompt
+// logprobs among these shard results, or "" when there is none.
+func promptLogprobsRefusal(results []shardItemResult) string {
+	for _, r := range results {
+		if r.errText != "" && promptLogprobsUnsupported(r.errText) {
+			return r.errText
+		}
+	}
+	return ""
+}
+
+// skippedShardItem is a question that was never sent to the server.
+func skippedShardItem(itemIndex int, item map[string]any, errText string) shardItemResult {
+	res := shardItemResult{
+		questionID: firstNonEmpty(stringValue(item["question_id"]), stringValue(item["questionId"]), stringValue(item["id"])),
+		itemIndex:  itemIndex,
+		question:   renderEvalQuestion(item),
+		errText:    errText,
+	}
+	return res
 }
 
 // scoreLoglikelihoodItem ranks each multiple-choice answer by the model's
