@@ -4128,6 +4128,7 @@ func TestMeasureOllamaEndpointCacheBustsEachRequest(t *testing.T) {
 func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t *testing.T) {
 	var mu sync.Mutex
 	var modelsHits, propsHits, chatHits int
+	var maxTokensSeen []float64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		switch r.URL.Path {
@@ -4147,9 +4148,20 @@ func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":8192}}`))
 		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mt := numberField(body, "max_tokens")
+			mu.Lock()
+			maxTokensSeen = append(maxTokensSeen, mt)
+			isPrefill := mt == 128
+			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n"))
-			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":256},\"timings\":{\"predicted_per_second\":80.0,\"prompt_per_second\":1000.0}}\n\n"))
+			if isPrefill {
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":4000,\"completion_tokens\":128},\"timings\":{\"predicted_per_second\":75.0,\"prompt_per_second\":4321.5}}\n\n"))
+			} else {
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":256},\"timings\":{\"predicted_per_second\":80.0,\"prompt_per_second\":1000.0}}\n\n"))
+			}
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -4172,13 +4184,13 @@ func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t
 		t.Fatalf("measureOpenAIEndpoint spectrum: %v", err)
 	}
 	if modelsHits != 1 {
-		t.Fatalf("/v1/models hits = %d, want 1 (deduplicated across 5 categories)", modelsHits)
+		t.Fatalf("/v1/models hits = %d, want 1 (deduplicated across 6 categories)", modelsHits)
 	}
 	if propsHits != 1 {
-		t.Fatalf("/props hits = %d, want 1 (deduplicated across 5 categories)", propsHits)
+		t.Fatalf("/props hits = %d, want 1 (deduplicated across 6 categories)", propsHits)
 	}
-	if chatHits != 5 {
-		t.Fatalf("/v1/chat/completions hits = %d, want 5", chatHits)
+	if chatHits != 6 {
+		t.Fatalf("/v1/chat/completions hits = %d, want 6 (5 decode + 4k prefill)", chatHits)
 	}
 	flags := asObject(metrics["engineFlags"])
 	if flags["canonicalPromptId"] != "spectrum" {
@@ -4188,11 +4200,20 @@ func TestMeasureOpenAIEndpointSpectrumDeduplicatesDiscoveryAndSetsPromptSource(t
 		t.Fatalf("promptSource = %v, want canonical:spectrum", flags["promptSource"])
 	}
 	spectrum, ok := metrics["promptSpectrum"].([]any)
-	if !ok || len(spectrum) != 5 {
-		t.Fatalf("promptSpectrum len = %d, want 5", len(spectrum))
+	if !ok || len(spectrum) != 6 {
+		t.Fatalf("promptSpectrum len = %d, want 6", len(spectrum))
 	}
 	if flags["maxTokens"] != 1024 {
 		t.Fatalf("spectrum default maxTokens = %v, want 1024", flags["maxTokens"])
+	}
+	if len(maxTokensSeen) != 6 || maxTokensSeen[5] != 128 {
+		t.Fatalf("prefill-v1 should default to max_tokens=128, saw %v", maxTokensSeen)
+	}
+	if metrics["tokSPrefill"] != 4321.5 {
+		t.Fatalf("headline tokSPrefill = %v, want 4321.5 from 4k prefill-v1 prompt", metrics["tokSPrefill"])
+	}
+	if metrics["tokSPrefillSource"] != "canonical_prefill_4k" {
+		t.Fatalf("tokSPrefillSource = %v, want canonical_prefill_4k", metrics["tokSPrefillSource"])
 	}
 }
 

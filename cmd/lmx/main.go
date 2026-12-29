@@ -6884,7 +6884,9 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 	prompts := resolveCanonicalSpectrum(args)
 	entries := make([]any, 0, len(prompts))
 	tokSValues := make([]float64, 0, len(prompts))
+	allTokSValues := make([]float64, 0, len(prompts))
 	prefillValues := make([]float64, 0, len(prompts))
+	longPrefillTokS := 0.0
 	ttftValues := make([]float64, 0, len(prompts))
 	totalValues := make([]float64, 0, len(prompts))
 	promptTokenValues := make([]float64, 0, len(prompts))
@@ -6892,12 +6894,16 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 	specDraftSum := 0.0
 	specAcceptedSum := 0.0
 	specCount := 0
+	explicitMaxTokens := opt(args, "max-tokens") != ""
 
 	var baseMetrics map[string]any
 	for idx, p := range prompts {
 		overrides := map[string]string{"canonical-prompt": p.ID}
 		if idx > 0 {
 			overrides["warmup"] = "0"
+		}
+		if p.Category == "prefill" && !explicitMaxTokens {
+			overrides["max-tokens"] = "128"
 		}
 		printStatus(args, "spectrum_category_start", map[string]any{"index": idx + 1, "total": len(prompts), "id": p.ID, "category": p.Category})
 		m, err := measure(cloneCLIArgsWithOpt(args, overrides))
@@ -6909,21 +6915,29 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 		}
 		tokS := numberField(m, "tokSOut")
 		if tokS > 0 {
-			tokSValues = append(tokSValues, tokS)
+			allTokSValues = append(allTokSValues, tokS)
+			if p.Category != "prefill" {
+				tokSValues = append(tokSValues, tokS)
+			}
 		}
 		if v := numberField(m, "tokSPrefill"); v > 0 {
 			prefillValues = append(prefillValues, v)
+			if p.Category == "prefill" {
+				longPrefillTokS = v
+			}
 		}
-		if v := numberField(m, "ttftMs"); v > 0 {
+		if v := numberField(m, "ttftMs"); v > 0 && p.Category != "prefill" {
 			ttftValues = append(ttftValues, v)
 		}
-		if v := numberField(m, "tokSTotal"); v > 0 {
+		if v := numberField(m, "tokSTotal"); v > 0 && p.Category != "prefill" {
 			totalValues = append(totalValues, v)
 		}
 		pt := numberField(m, "promptTokens")
 		ot := numberField(m, "outputTokens")
-		promptTokenValues = append(promptTokenValues, pt)
-		outputTokenValues = append(outputTokenValues, ot)
+		if p.Category != "prefill" {
+			promptTokenValues = append(promptTokenValues, pt)
+			outputTokenValues = append(outputTokenValues, ot)
+		}
 
 		entry := map[string]any{
 			"promptId":     p.ID,
@@ -6971,6 +6985,9 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 		})
 	}
 
+	if len(tokSValues) == 0 {
+		tokSValues = allTokSValues
+	}
 	if baseMetrics == nil || len(tokSValues) == 0 {
 		return nil, cliError{"spectrum_failed", "No prompt spectrum categories produced a valid tok/s measurement.", nil, nil}
 	}
@@ -6984,9 +7001,16 @@ func runRemoteSpectrum(args cliArgs, measure func(cliArgs) (map[string]any, erro
 	out["tokSOutMean"] = roundMetric(meanTokS)
 	out["tokSOutMedian"] = roundMetric(medianTokS)
 	out["promptSpectrum"] = entries
-	out["promptTokens"] = math.Round(meanOf(promptTokenValues))
-	out["outputTokens"] = math.Round(meanOf(outputTokenValues))
-	if len(prefillValues) > 0 {
+	if len(promptTokenValues) > 0 {
+		out["promptTokens"] = math.Round(meanOf(promptTokenValues))
+	}
+	if len(outputTokenValues) > 0 {
+		out["outputTokens"] = math.Round(meanOf(outputTokenValues))
+	}
+	if longPrefillTokS > 0 {
+		out["tokSPrefill"] = roundMetric(longPrefillTokS)
+		out["tokSPrefillSource"] = "canonical_prefill_4k"
+	} else if len(prefillValues) > 0 {
 		out["tokSPrefill"] = roundMetric(medianOf(prefillValues))
 	}
 	if len(ttftValues) > 0 {
@@ -7074,7 +7098,10 @@ func measureOpenAIEndpoint(args cliArgs, hfID string) (map[string]any, error) {
 }
 
 func remoteDefaultMaxTokens(args cliArgs) int {
-	if opt(args, "canonical-prompt") != "" {
+	if id := strings.ToLower(strings.TrimSpace(opt(args, "canonical-prompt"))); id != "" {
+		if id == "prefill" || id == "prefill-v1" {
+			return 128
+		}
 		// Thinking/reasoning models (Qwen3/3.5/4, DeepSeek-R1, etc.) routinely spend
 		// 200-500 tokens inside <think> before emitting the actual JSON/code/prose
 		// answer. 1024 gives them room to complete reasoning + category output while

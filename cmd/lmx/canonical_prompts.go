@@ -108,6 +108,14 @@ var canonicalPrompts = []canonicalPrompt{
 			"At 03:14 UTC on Tuesday, automated alerts fired for elevated 503 responses on the inference gateway in us-east. Initial dashboards showed GPU utilization dropping from 84% to 9% across six worker nodes while gateway CPU climbed to 96%. On-call engineers first suspected a bad model weight push from Monday evening, but rolling back the model manifest at 03:29 UTC did not restore traffic. Inspection of gateway logs at 03:38 UTC revealed thousands of stuck SSE streams waiting on an upstream health probe that had defaulted to no response-header timeout after a proxy refactor deployed at 02:50 UTC. One worker node had entered a thermal throttle state and accepted TCP connections without writing HTTP headers; because the load balancer kept routing retries to that node while health checks hung, every gateway worker pool exhausted its file descriptors within 20 minutes. At 03:47 UTC, engineers drained the throttled node and restarted the gateway pods with a 15-second header timeout override. Error rates returned below 0.2% by 03:54 UTC. Roughly 11,400 requests failed over 40 minutes; zero data was lost, and all failed billable requests were automatically refunded.",
 		}, "\n"),
 	},
+	{
+		ID:              "prefill-v1",
+		Category:        "prefill",
+		ShortLabel:      "Prefill (4k)",
+		Title:           "Long prefill (4k)",
+		MinOutputTokens: 64,
+		Text:            canonicalPrefillV1Text,
+	},
 }
 
 func isSpectrumPromptFlag(id string) bool {
@@ -176,10 +184,11 @@ func fetchCanonicalPrompts(args cliArgs) []canonicalPrompt {
 	return prompts
 }
 
-// resolveCanonicalSpectrum returns all 5 canonical spectrum prompts, preferring
-// the server's live list when available and falling back to the embedded table.
+// resolveCanonicalSpectrum returns all 6 canonical spectrum prompts (5 decode
+// categories + 4k prefill), preferring the server's live list when it includes
+// all categories and falling back to the embedded table.
 func resolveCanonicalSpectrum(args cliArgs) []canonicalPrompt {
-	if remote := fetchCanonicalPrompts(args); len(remote) >= 5 {
+	if remote := fetchCanonicalPrompts(args); len(remote) >= len(canonicalPrompts) {
 		hasCats := true
 		for _, p := range remote {
 			if p.Category == "" {
