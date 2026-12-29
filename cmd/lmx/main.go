@@ -12958,7 +12958,7 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --no-browser            Do not open the device-login browser automatically
   --start                  auth login: print deviceCode + verificationUriComplete and exit without polling
   --poll <deviceCode>      auth login: poll an existing deviceCode started with --start
-  --scope <scope>          auth login: requested API key scope (full or rent_host)
+  --scope <scope>          auth login: requested API key scope (full, rent_host, or amail)
   --name <label>           auth login / keys create: human label for the API key
   --profile <name>         Load saved defaults from lmx profile save
   --model <hfId>           HuggingFace model ID
