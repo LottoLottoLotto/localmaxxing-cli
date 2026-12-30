@@ -358,9 +358,9 @@ func startComputeContainer(sessionID, dockerImage, sshPubKey, gpus, acceleratorT
 	}
 
 	containerName := "lmx-compute-" + sessionID
-	// Bootstrap script injects authorized_keys and runs sshd in foreground.
+	// Bootstrap script injects authorized_keys and runs pubkey-only sshd in foreground.
 	bootCmd := fmt.Sprintf(
-		"mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e",
+		"export DEBIAN_FRONTEND=noninteractive && mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no",
 		sshPubKey,
 	)
 
@@ -375,6 +375,8 @@ func startComputeContainer(sessionID, dockerImage, sshPubKey, gpus, acceleratorT
 		"--cap-add", "SETGID",
 		"--cap-add", "SETUID",
 		"--cap-add", "NET_BIND_SERVICE",
+		"--cap-add", "SYS_CHROOT",
+		"--cap-add", "AUDIT_WRITE",
 		"--pids-limit", "512",
 		"-p", fmt.Sprintf("%d:22", sshPort),
 	}
