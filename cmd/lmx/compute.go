@@ -480,8 +480,11 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	if err := ensureComputeNetwork(); err != nil {
 		return "", nil, err
 	}
-	if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
-		return "", nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	// Skip docker pull when the image is already cached locally (e.g. via --prepull) for ~2s boots.
+	if err := exec.Command("docker", "image", "inspect", o.DockerImage).Run(); err != nil {
+		if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
+			return "", nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 
 	if err := os.MkdirAll(computeWorkspaceRoot, 0o700); err != nil {
@@ -528,7 +531,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		)
 	}
 	bootCmd := "export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace /etc/profile.d && " +
-		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' | sed 's/^/export /' > /etc/profile.d/lmx-env.sh && " +
+		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' | sed \"s/'/'\\\\''/g; s/=/='/; s/$/'/; s/^/export /\" > /etc/profile.d/lmx-env.sh && " +
 		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' > /etc/environment && " +
 		"grep -q 'cd /workspace' /root/.bashrc 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.bashrc && " +
 		"(command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
@@ -614,6 +617,23 @@ func computeStringField(m map[string]any, key string) string {
 	}
 	s, _ := m[key].(string)
 	return s
+}
+
+func prepullComputeImages(images []string) {
+	for _, img := range images {
+		if err := exec.Command("docker", "image", "inspect", img).Run(); err == nil {
+			fmt.Printf("[prepull] cached: %s\n", img)
+			continue
+		}
+		t0 := time.Now()
+		fmt.Printf("[prepull] pulling %s...\n", img)
+		out, err := exec.Command("docker", "pull", img).CombinedOutput()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[prepull] failed %s: %v (%s)\n", img, err, strings.TrimSpace(string(out)))
+			continue
+		}
+		fmt.Printf("[prepull] ready: %s (%.1fs)\n", img, time.Since(t0).Seconds())
+	}
 }
 
 func stopComputeContainer(containerID, sessionID string) {
@@ -712,9 +732,17 @@ func handleComputeHost(args cliArgs) error {
 
 	// Clean up stale renter images older than 7 days on idle startup so host disk stays healthy.
 	_ = exec.Command("docker", "image", "prune", "-f", "--filter", "until=168h").Run()
-	if hasFlag(args, "prepull") {
-		fmt.Println("Pre-pulling base CUDA compute image for fast 2-second container boots...")
-		_ = exec.Command("docker", "pull", "nvidia/cuda:12.4.1-base-ubuntu22.04").Run()
+	if hasFlag(args, "prepull") || opt(args, "prepull-images") != "" {
+		imgs := []string{"nvidia/cuda:12.4.1-base-ubuntu22.04"}
+		if custom := opt(args, "prepull-images"); custom != "" {
+			imgs = nil
+			for _, part := range strings.Split(custom, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					imgs = append(imgs, p)
+				}
+			}
+		}
+		prepullComputeImages(imgs)
 	}
 
 	fmt.Printf("Hosting compute on %s (heartbeat every 10s; Ctrl+C to stop)...\n", apiURL(args))
