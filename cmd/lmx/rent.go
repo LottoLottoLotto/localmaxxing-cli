@@ -695,8 +695,9 @@ func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
 		Data []struct {
 			ID  string `json:"id"`
 			EMX *struct {
-				Registered  bool   `json:"registered"`
-				Unavailable string `json:"unavailable"`
+				Registered  bool            `json:"registered"`
+				Unavailable string          `json:"unavailable"`
+				Hardware    json.RawMessage `json:"hardware"`
 				Instances   []struct {
 					Status string `json:"status"`
 				} `json:"instances"`
@@ -737,8 +738,13 @@ func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
 			unhealthyReasons = append(unhealthyReasons, entry.ID+" (unavailable: "+entry.EMX.Unavailable+")")
 			continue
 		}
-		if cfg.AllowOnDemand && entry.EMX.Registered {
+		hw := strings.TrimSpace(string(entry.EMX.Hardware))
+		if cfg.AllowOnDemand && entry.EMX.Registered && hw != "" && hw != "null" {
 			ready++
+			continue
+		}
+		if cfg.AllowOnDemand && entry.EMX.Registered {
+			unhealthyReasons = append(unhealthyReasons, entry.ID+" (no hardware available to start)")
 			continue
 		}
 		unhealthyReasons = append(unhealthyReasons, entry.ID+" (stopped)")

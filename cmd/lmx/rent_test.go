@@ -1343,11 +1343,18 @@ func TestProbeRentTargetModelReadiness(t *testing.T) {
 			wantErr:       true,
 		},
 		{
-			name:          "emx registered on-demand model allowed when --model explicit",
+			name:          "emx registered on-demand model with hardware allowed when --model explicit",
+			statusCode:    http.StatusOK,
+			body:          `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"hardware":{"kind":"gpu","gpus":1},"instances":[]}}]}`,
+			allowOnDemand: true,
+			wantErr:       false,
+		},
+		{
+			name:          "emx registered on-demand model without hardware rejected even with --model",
 			statusCode:    http.StatusOK,
 			body:          `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"instances":[]}}]}`,
 			allowOnDemand: true,
-			wantErr:       false,
+			wantErr:       true,
 		},
 		{
 			name:          "emx unavailable model rejected even with --model",
