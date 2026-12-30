@@ -83,11 +83,16 @@ func TestBuildInferenceMatrixEnvelopeNamesUnidentifiedEngine(t *testing.T) {
 	if got := inferenceMatrixSummary(envelope)["engine"]; got != "custom" {
 		t.Fatalf("summary engine = %v, want the named engine", got)
 	}
-	// An engine the bench identified cannot be relabelled, and is not repeated in the envelope.
+	// An engine the bench identified cannot be relabelled, and is not repeated in the envelope
+	// (except ttmx on a vllm report, since ttmx exposes vllm Prometheus metrics).
 	input = matrixTestInput("vllm")
 	input.EngineName = "custom"
 	if _, err := buildInferenceMatrixEnvelope(input); err == nil || err.(cliError).Code != "matrix_engine_mismatch" {
 		t.Fatalf("relabelling a vllm report must be rejected, got %v", err)
+	}
+	input.EngineName = "ttmx"
+	if envelope, err = buildInferenceMatrixEnvelope(input); err != nil || envelope["engineName"] != "ttmx" {
+		t.Fatalf("vllm report overridden with --engine-name ttmx: engineName %v, err %v", envelope["engineName"], err)
 	}
 	input.EngineName = "vllm"
 	if envelope, err = buildInferenceMatrixEnvelope(input); err != nil || envelope["engineName"] != nil {

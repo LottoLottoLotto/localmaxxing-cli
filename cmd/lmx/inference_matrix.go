@@ -235,10 +235,15 @@ func buildInferenceMatrixEnvelope(in inferenceMatrixInput) (map[string]any, erro
 	engineName := normalizeEngineName(in.EngineName)
 	switch {
 	case inferenceMatrixEngines[engine]:
-		if engineName != "" && engineName != engine {
-			return nil, cliError{"matrix_engine_mismatch", fmt.Sprintf("--engine-name %s does not match the engine llm-inference-bench measured (%s).", engineName, engine), []string{"Drop --engine-name: the report already names the engine."}, map[string]any{"engine": engine, "engineName": engineName}}
+		if engine == "vllm" && engineName == "ttmx" {
+			// ttmx exposes vllm:num_requests_running Prometheus metrics for queue tracking,
+			// which llm-inference-bench auto-detects as vllm; allow explicit --engine-name ttmx.
+		} else {
+			if engineName != "" && engineName != engine {
+				return nil, cliError{"matrix_engine_mismatch", fmt.Sprintf("--engine-name %s does not match the engine llm-inference-bench measured (%s).", engineName, engine), []string{"Drop --engine-name: the report already names the engine."}, map[string]any{"engine": engine, "engineName": engineName}}
+			}
+			engineName = ""
 		}
-		engineName = ""
 	case engine == inferenceMatrixProxyEngine:
 		if engineName == "" {
 			return nil, cliError{"matrix_engine_name_required", "llm-inference-bench could not identify the engine (it measured an OpenAI-compatible server), so the upload must name it.", []string{"Pass --engine-name <engine>, e.g. --engine-name custom, with --engine-version / --engine-repository / --engine-build / --engine-commit as for speed tests.", "For an engine outside LocalMaxxing's list, pass --engine-name custom --custom-engine-name <name>; names are reviewed before they show on leaderboards.", "Matrices must come from a local server you run, not a hosted API."}, map[string]any{"engine": engine}}
