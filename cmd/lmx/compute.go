@@ -493,9 +493,41 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		return "", nil, fmt.Errorf("write authorized_keys: %w", err)
 	}
 
+	// Auto-generate a per-session Jupyter token when port 8888 is exposed.
+	jupyterToken := ""
+	has8888 := false
+	for _, p := range o.ExposedPorts {
+		if p == 8888 {
+			has8888 = true
+			break
+		}
+	}
+	if has8888 {
+		jupyterToken = randomHex16()
+	}
+
 	containerName := "lmx-compute-" + o.SessionID
-	// Bootstrap script contains ZERO untrusted inputs; sshd reads the read-only mounted key file.
-	bootCmd := "export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
+	// Bootstrap script contains ZERO untrusted inputs:
+	// 1. Exports Docker's PID-1 env (CUDA, conda, PATH, etc.) into /etc/profile.d/lmx-env.sh & /etc/environment so sshd doesn't strip them.
+	// 2. Sets /workspace as the default directory on interactive SSH login.
+	// 3. Installs openssh-server only if missing (pre-baked images skip apt and boot in ~2s).
+	// 4. Starts JupyterLab on :8888 in background if installed and port 8888 is exposed.
+	// 5. Starts pubkey-only sshd reading the read-only mounted authorized_keys file.
+	jupyterCmd := ""
+	if has8888 && jupyterToken != "" {
+		jupyterCmd = fmt.Sprintf(
+			"if command -v jupyter >/dev/null 2>&1; then nohup jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --ServerApp.token=%s --notebook-dir=/workspace >/var/log/jupyter.log 2>&1 & fi && ",
+			jupyterToken,
+		)
+	}
+	bootCmd := "export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace /etc/profile.d && " +
+		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' | sed 's/^/export /' > /etc/profile.d/lmx-env.sh && " +
+		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' > /etc/environment && " +
+		"grep -q 'cd /workspace' /root/.bashrc 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.bashrc && " +
+		"(command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
+		"ssh-keygen -A >/dev/null 2>&1 && " +
+		jupyterCmd +
+		"exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
 	dockerArgs := []string{
 		"run", "-d",
@@ -535,7 +567,11 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		}
 		dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%d:%d", hostPort, p))
 		pubHost := firstNonEmpty(o.PublicHost, "127.0.0.1")
-		webURLs[strconv.Itoa(p)] = fmt.Sprintf("http://%s:%d", pubHost, hostPort)
+		urlStr := fmt.Sprintf("http://%s:%d", pubHost, hostPort)
+		if p == 8888 && jupyterToken != "" {
+			urlStr += "/?token=" + jupyterToken
+		}
+		webURLs[strconv.Itoa(p)] = urlStr
 	}
 	if o.AcceleratorType == "cuda" {
 		dockerArgs = append(dockerArgs, "--gpus", o.GPUs)
@@ -553,6 +589,15 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		return "", nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), webURLs, nil
+}
+
+func randomHex16() string {
+	b := make([]byte, 16)
+	if f, err := os.Open("/dev/urandom"); err == nil {
+		_, _ = f.Read(b)
+		_ = f.Close()
+	}
+	return fmt.Sprintf("%x", b)
 }
 
 func computeStringField(m map[string]any, key string) string {
@@ -655,6 +700,13 @@ func handleComputeHost(args cliArgs) error {
 			return nil, err
 		}
 		return asObject(res), nil
+	}
+
+	// Clean up stale renter images older than 7 days on idle startup so host disk stays healthy.
+	_ = exec.Command("docker", "image", "prune", "-f", "--filter", "until=168h").Run()
+	if hasFlag(args, "prepull") {
+		fmt.Println("Pre-pulling base CUDA compute image for fast 2-second container boots...")
+		_ = exec.Command("docker", "pull", "nvidia/cuda:12.4.1-base-ubuntu22.04").Run()
 	}
 
 	fmt.Printf("Hosting compute on %s (heartbeat every 10s; Ctrl+C to stop)...\n", apiURL(args))
