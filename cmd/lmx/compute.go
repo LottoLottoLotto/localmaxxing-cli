@@ -464,6 +464,7 @@ type computeStartOpts struct {
 	AcceleratorType string
 	SSHPort         int
 	ExposedPorts    []int
+	PublicHost      string
 	CPUCores        int
 	RAMGb           int
 	ShmGb           int
@@ -533,7 +534,8 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 			continue
 		}
 		dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%d:%d", hostPort, p))
-		webURLs[strconv.Itoa(p)] = fmt.Sprintf("http://127.0.0.1:%d", hostPort)
+		pubHost := firstNonEmpty(o.PublicHost, "127.0.0.1")
+		webURLs[strconv.Itoa(p)] = fmt.Sprintf("http://%s:%d", pubHost, hostPort)
 	}
 	if o.AcceleratorType == "cuda" {
 		dockerArgs = append(dockerArgs, "--gpus", o.GPUs)
@@ -719,6 +721,7 @@ func handleComputeHost(args cliArgs) error {
 						AcceleratorType: specs.AcceleratorType,
 						SSHPort:         sshPort,
 						ExposedPorts:    exposed,
+						PublicHost:      directHost,
 						CPUCores:        allocCores,
 						RAMGb:           allocRAM,
 						ShmGb:           allocShm,
