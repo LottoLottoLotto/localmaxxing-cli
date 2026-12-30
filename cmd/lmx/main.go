@@ -305,6 +305,8 @@ func runWithArgs(args cliArgs) error {
 		return handleEngines(args)
 	case "rent":
 		return handleRent(positional(args, 1), args)
+	case "compute":
+		return handleCompute(positional(args, 1), args)
 	case "mail", "amail":
 		return handleMail(positional(args, 1), args)
 	case "gateway":

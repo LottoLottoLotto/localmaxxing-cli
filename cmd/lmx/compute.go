@@ -1,0 +1,586 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func handleCompute(sub string, args cliArgs) error {
+	switch sub {
+	case "", "ls", "list":
+		return handleComputeList(args)
+	case "sessions":
+		return handleComputeSessions(args)
+	case "launch":
+		return handleComputeLaunch(args)
+	case "ssh":
+		return handleComputeSSH(args)
+	case "stop":
+		return handleComputeStop(args)
+	case "host":
+		return handleComputeHost(args)
+	}
+	return cliError{
+		"unknown_subcommand",
+		"Unknown compute subcommand: " + sub,
+		[]string{"Use lmx compute ls, launch, sessions, ssh, stop, or host."},
+		map[string]any{"subcommand": sub},
+	}
+}
+
+func handleComputeList(args cliArgs) error {
+	qs := url.Values{}
+	if gpu := opt(args, "gpu"); gpu != "" {
+		qs.Set("gpu", gpu)
+	}
+	if acc := opt(args, "accelerator"); acc != "" {
+		qs.Set("accelerator", acc)
+	}
+	if hasFlag(args, "online") {
+		qs.Set("onlineOnly", "true")
+	}
+	endpoint := apiURL(args) + "/api/compute/machines"
+	if enc := qs.Encode(); enc != "" {
+		endpoint += "?" + enc
+	}
+	parsed, err := fetchJSON("GET", endpoint, apiKey(args), nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var resp struct {
+		Machines []struct {
+			ID              string  `json:"id"`
+			Title           string  `json:"title"`
+			GPUModel        string  `json:"gpuModel"`
+			GPUCount        int     `json:"gpuCount"`
+			VRAMGb          int     `json:"vramGb"`
+			AcceleratorType string  `json:"acceleratorType"`
+			CPUCores        int     `json:"cpuCores"`
+			RAMGb           int     `json:"ramGb"`
+			DiskGb          int     `json:"diskGb"`
+			PricePerHourUSD float64 `json:"pricePerHourUsd"`
+			Status          string  `json:"status"`
+			Live            bool    `json:"live"`
+		} `json:"machines"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	if len(resp.Machines) == 0 {
+		fmt.Println("No compute machines listed yet. Run `lmx compute host` to list yours.")
+		return nil
+	}
+	fmt.Printf("%-26s %-10s %-26s %-10s %-14s %s\n", "ID", "STATUS", "GPU", "VRAM", "SPECS", "PRICE")
+	for _, m := range resp.Machines {
+		st := m.Status
+		if m.Live && m.Status == "ONLINE" {
+			st = "ONLINE"
+		}
+		price := "Free"
+		if m.PricePerHourUSD > 0 {
+			price = fmt.Sprintf("$%.2f/hr", m.PricePerHourUSD)
+		}
+		gpu := fmt.Sprintf("%dx %s", m.GPUCount, m.GPUModel)
+		if len(gpu) > 25 {
+			gpu = gpu[:25]
+		}
+		fmt.Printf("%-26s %-10s %-26s %-10s %-14s %s\n",
+			m.ID, st, gpu, fmt.Sprintf("%d GB", m.VRAMGb),
+			fmt.Sprintf("%dc/%dG/%dG", m.CPUCores, m.RAMGb, m.DiskGb), price)
+	}
+	return nil
+}
+
+func handleComputeSessions(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute sessions needs your LocalMaxxing API key.")
+	}
+	endpoint := apiURL(args) + "/api/compute/sessions"
+	if opt(args, "role") == "host" {
+		endpoint += "?role=host"
+	}
+	parsed, err := fetchJSON("GET", endpoint, key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var resp struct {
+		Sessions []struct {
+			ID            string  `json:"id"`
+			Status        string  `json:"status"`
+			DockerImage   string  `json:"dockerImage"`
+			SSHCommand    string  `json:"sshCommand"`
+			BilledSeconds int     `json:"billedSeconds"`
+			ChargedUSD    float64 `json:"chargedUsd"`
+		} `json:"sessions"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	if len(resp.Sessions) == 0 {
+		fmt.Println("No compute sessions.")
+		return nil
+	}
+	for _, s := range resp.Sessions {
+		fmt.Printf("%s  %-12s  $%.4f (%ds)  %s\n", s.ID, s.Status, s.ChargedUSD, s.BilledSeconds, s.DockerImage)
+		if s.SSHCommand != "" {
+			fmt.Printf("  %s\n", s.SSHCommand)
+		}
+	}
+	return nil
+}
+
+func readDefaultSSHPubKey(pathFlag string) (string, error) {
+	if pathFlag != "" {
+		b, err := os.ReadFile(pathFlag)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	home, _ := os.UserHomeDir()
+	for _, name := range []string{"id_ed25519.pub", "id_rsa.pub"} {
+		p := filepath.Join(home, ".ssh", name)
+		if b, err := os.ReadFile(p); err == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				return s, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no SSH public key found in ~/.ssh/{id_ed25519,id_rsa}.pub; pass --ssh-key PATH")
+}
+
+func handleComputeLaunch(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute launch needs your LocalMaxxing API key.")
+	}
+	machineID := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, 2))
+	if machineID == "" {
+		return cliError{"missing_argument", "Usage: lmx compute launch <machineId> [--template pytorch-cuda | --image IMG] [--ssh-key PATH]", nil, nil}
+	}
+	pubKey, err := readDefaultSSHPubKey(opt(args, "ssh-key"))
+	if err != nil {
+		return err
+	}
+	body := map[string]any{
+		"machineId":    machineID,
+		"sshPublicKey": pubKey,
+	}
+	if img := opt(args, "image"); img != "" {
+		body["dockerImage"] = img
+	} else {
+		body["templateId"] = firstNonEmpty(opt(args, "template"), "pytorch-cuda")
+	}
+	if d := opt(args, "disk"); d != "" {
+		if n, err := strconv.Atoi(d); err == nil && n > 0 {
+			body["diskGb"] = n
+		}
+	}
+	if ms := opt(args, "max-spend"); ms != "" {
+		if v, err := strconv.ParseFloat(ms, 64); err == nil && v > 0 {
+			body["maxSpendUsd"] = v
+		}
+	}
+
+	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions", key, body)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var out struct {
+		Session struct {
+			ID         string `json:"id"`
+			Status     string `json:"status"`
+			SSHCommand string `json:"sshCommand"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	fmt.Printf("Launched compute session %s (status: %s)\n", out.Session.ID, out.Session.Status)
+	if out.Session.SSHCommand != "" {
+		fmt.Printf("Connect: %s\n", out.Session.SSHCommand)
+	} else {
+		fmt.Printf("Wait for host provisioning, then run:\n  lmx compute ssh %s\n", out.Session.ID)
+	}
+	return nil
+}
+
+func handleComputeSSH(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute ssh needs your LocalMaxxing API key.")
+	}
+	sessionID := positional(args, 2)
+	if sessionID == "" {
+		return cliError{"missing_argument", "Usage: lmx compute ssh <sessionId>", nil, nil}
+	}
+	parsed, err := fetchJSON("GET", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID), key, nil)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(parsed)
+	var out struct {
+		Session struct {
+			Status  string `json:"status"`
+			SSHHost string `json:"sshHost"`
+			SSHPort int    `json:"sshPort"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Session.SSHHost == "" || out.Session.SSHPort == 0 {
+		return fmt.Errorf("session %s is %s and has no SSH endpoint yet", sessionID, out.Session.Status)
+	}
+	cmd := exec.Command("ssh", "-p", strconv.Itoa(out.Session.SSHPort), "-o", "StrictHostKeyChecking=accept-new", "root@"+out.Session.SSHHost)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func handleComputeStop(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute stop needs your LocalMaxxing API key.")
+	}
+	sessionID := positional(args, 2)
+	if sessionID == "" {
+		return cliError{"missing_argument", "Usage: lmx compute stop <sessionId>", nil, nil}
+	}
+	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID)+"/stop", key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	fmt.Printf("Stop requested for compute session %s.\n", sessionID)
+	return nil
+}
+
+type detectedHostSpecs struct {
+	GPUModel        string
+	GPUCount        int
+	VRAMGb          int
+	AcceleratorType string
+	CPUCores        int
+	RAMGb           int
+	DiskGb          int
+}
+
+func detectLocalComputeSpecs() detectedHostSpecs {
+	specs := detectedHostSpecs{
+		GPUModel:        "CPU",
+		GPUCount:        1,
+		VRAMGb:          8,
+		AcceleratorType: "cpu",
+		CPUCores:        runtime.NumCPU(),
+		RAMGb:           16,
+		DiskGb:          100,
+	}
+	// Detect NVIDIA GPU via nvidia-smi
+	if out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output(); err == nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		var totalMB int
+		var name string
+		count := 0
+		for _, line := range lines {
+			parts := strings.Split(line, ",")
+			if len(parts) < 2 {
+				continue
+			}
+			if name == "" {
+				name = strings.TrimSpace(parts[0])
+			}
+			if mb, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+				totalMB += mb
+			}
+			count++
+		}
+		if count > 0 && name != "" {
+			specs.GPUModel = name
+			specs.GPUCount = count
+			specs.VRAMGb = max(1, (totalMB+512)/1024)
+			specs.AcceleratorType = "cuda"
+		}
+	} else if matches, _ := filepath.Glob("/dev/tenstorrent/*"); len(matches) > 0 {
+		specs.GPUModel = "Tenstorrent Blackhole"
+		specs.GPUCount = len(matches)
+		specs.VRAMGb = len(matches) * 32
+		specs.AcceleratorType = "tenstorrent"
+	}
+	// Detect system RAM from /proc/meminfo
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.Atoi(fields[1]); err == nil {
+						specs.RAMGb = max(1, kb/(1024*1024))
+					}
+				}
+				break
+			}
+		}
+	}
+	return specs
+}
+
+func startComputeContainer(sessionID, dockerImage, sshPubKey, gpus, acceleratorType string, sshPort int) (string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", fmt.Errorf("docker not found on PATH: %w", err)
+	}
+	if out, err := exec.Command("docker", "pull", dockerImage).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	containerName := "lmx-compute-" + sessionID
+	// Bootstrap script injects authorized_keys and runs sshd in foreground.
+	bootCmd := fmt.Sprintf(
+		"mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e",
+		sshPubKey,
+	)
+
+	dockerArgs := []string{
+		"run", "-d",
+		"--name", containerName,
+		"--security-opt", "no-new-privileges",
+		"--cap-drop", "ALL",
+		"--cap-add", "CHOWN",
+		"--cap-add", "DAC_OVERRIDE",
+		"--cap-add", "FOWNER",
+		"--cap-add", "SETGID",
+		"--cap-add", "SETUID",
+		"--cap-add", "NET_BIND_SERVICE",
+		"--pids-limit", "512",
+		"-p", fmt.Sprintf("%d:22", sshPort),
+	}
+	if acceleratorType == "cuda" {
+		dockerArgs = append(dockerArgs, "--gpus", gpus)
+	} else if acceleratorType == "tenstorrent" {
+		dockerArgs = append(dockerArgs, "--device", "/dev/tenstorrent:/dev/tenstorrent")
+	}
+	dockerArgs = append(dockerArgs, dockerImage, "sh", "-c", bootCmd)
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("docker", dockerArgs...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func computeStringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return s
+}
+
+func stopComputeContainer(containerID string) {
+	if containerID == "" {
+		return
+	}
+	_ = exec.Command("docker", "rm", "-f", containerID).Run()
+}
+
+func handleComputeHost(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute host needs your LocalMaxxing API key.")
+	}
+	specs := detectLocalComputeSpecs()
+	title := firstNonEmpty(opt(args, "title"), fmt.Sprintf("%dx %s (%d GB)", specs.GPUCount, specs.GPUModel, specs.VRAMGb))
+	price := 0.25
+	if p := opt(args, "price"); p != "" {
+		if v, err := strconv.ParseFloat(p, 64); err == nil && v >= 0 {
+			price = v
+		}
+	}
+	gpus := firstNonEmpty(opt(args, "gpus"), "all")
+	directHost := opt(args, "direct-host")
+	region := opt(args, "region")
+	sshPort := 22022
+	if sp := opt(args, "ssh-port"); sp != "" {
+		if v, err := strconv.Atoi(sp); err == nil && v > 0 {
+			sshPort = v
+		}
+	}
+
+	machineID := opt(args, "machine-id")
+	if machineID == "" {
+		payload := map[string]any{
+			"title":           title,
+			"gpuModel":        specs.GPUModel,
+			"gpuCount":        specs.GPUCount,
+			"vramGb":          specs.VRAMGb,
+			"acceleratorType": specs.AcceleratorType,
+			"cpuCores":        specs.CPUCores,
+			"ramGb":           specs.RAMGb,
+			"diskGb":          specs.DiskGb,
+			"pricePerHourUsd": price,
+			"isolationTier":   "docker",
+		}
+		if region != "" {
+			payload["region"] = region
+		}
+		if directHost != "" {
+			payload["directHost"] = directHost
+		}
+		created, err := fetchJSON("POST", apiURL(args)+"/api/compute/machines", key, payload)
+		if err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(created)
+		var out struct {
+			Machine struct {
+				ID string `json:"id"`
+			} `json:"machine"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		if out.Machine.ID == "" {
+			return fmt.Errorf("server did not return a machine ID")
+		}
+		machineID = out.Machine.ID
+		fmt.Printf("Registered compute machine %s (%s · $%.2f/hr)\n", machineID, title, price)
+	} else {
+		fmt.Printf("Resuming compute machine %s\n", machineID)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var activeSessionID string
+	var activeContainerID string
+	var leaseExpiresAt time.Time
+
+	hbURL := apiURL(args) + "/api/compute/machines/" + url.PathEscape(machineID) + "/heartbeat"
+	sendHeartbeat := func(body map[string]any) (map[string]any, error) {
+		res, err := fetchJSON("POST", hbURL, key, body)
+		if err != nil {
+			return nil, err
+		}
+		return asObject(res), nil
+	}
+
+	fmt.Printf("Hosting compute on %s (heartbeat every 10s; Ctrl+C to stop)...\n", apiURL(args))
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		// Enforce local lease TTL if we lose server contact while hosting a container.
+		if activeContainerID != "" && !leaseExpiresAt.IsZero() && time.Now().After(leaseExpiresAt) {
+			fmt.Printf("[lease expired] stopping container %s\n", activeContainerID)
+			stopComputeContainer(activeContainerID)
+			activeContainerID = ""
+			activeSessionID = ""
+		}
+
+		res, err := sendHeartbeat(map[string]any{"status": "ONLINE"})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", err)
+		} else if action := asObject(res["action"]); action != nil {
+			switch computeStringField(action, "type") {
+			case "start":
+				sid := computeStringField(action, "sessionId")
+				img := computeStringField(action, "dockerImage")
+				pub := computeStringField(action, "sshPublicKey")
+				if sid != "" && sid != activeSessionID {
+					fmt.Printf("[start] provisioning session %s (%s)...\n", sid, img)
+					cid, startErr := startComputeContainer(sid, img, pub, gpus, specs.AcceleratorType, sshPort)
+					if startErr != nil {
+						fmt.Fprintf(os.Stderr, "[start] failed: %v\n", startErr)
+						_, _ = sendHeartbeat(map[string]any{
+							"sessionUpdate": map[string]any{
+								"sessionId":     sid,
+								"status":        "FAILED",
+								"failureReason": startErr.Error(),
+							},
+						})
+					} else {
+						activeSessionID = sid
+						activeContainerID = cid
+						leaseExpiresAt = time.Now().Add(5 * time.Minute)
+						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
+						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], sshPort, hostAddr)
+						_, _ = sendHeartbeat(map[string]any{
+							"sessionUpdate": map[string]any{
+								"sessionId":   sid,
+								"status":      "RUNNING",
+								"containerId": cid,
+								"sshHost":     hostAddr,
+								"sshPort":     sshPort,
+							},
+						})
+					}
+				}
+			case "stop":
+				sid := computeStringField(action, "sessionId")
+				cid := firstNonEmpty(computeStringField(action, "containerId"), activeContainerID)
+				fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
+				stopComputeContainer(cid)
+				activeContainerID = ""
+				activeSessionID = ""
+				leaseExpiresAt = time.Time{}
+				_, _ = sendHeartbeat(map[string]any{
+					"sessionUpdate": map[string]any{
+						"sessionId": sid,
+						"status":    "STOPPED",
+					},
+				})
+			case "keepalive":
+				if exp := computeStringField(action, "leaseExpiresAt"); exp != "" {
+					if t, err := time.Parse(time.RFC3339, exp); err == nil {
+						leaseExpiresAt = t
+					}
+				}
+			}
+		}
+
+		select {
+		case <-sigCh:
+			fmt.Println("\nShutting down compute host...")
+			if activeContainerID != "" {
+				stopComputeContainer(activeContainerID)
+				_, _ = sendHeartbeat(map[string]any{
+					"status": "OFFLINE",
+					"sessionUpdate": map[string]any{
+						"sessionId": activeSessionID,
+						"status":    "STOPPED",
+					},
+				})
+			} else {
+				_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
+			}
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
