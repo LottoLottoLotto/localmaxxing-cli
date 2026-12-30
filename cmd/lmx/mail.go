@@ -235,8 +235,9 @@ func handleMailSetup(args cliArgs) error {
 	fmt.Printf("Limits: %s\n", describeMailLimits(issued.Limits))
 	if address != "" {
 		fmt.Printf("Initialized agent: %s\n", address)
+		fmt.Println("Next: mmx bot init (auto-connect local emx) && mmx ui")
 	} else {
-		fmt.Printf("Next: mmx init NAME@%s\n", issued.Domain)
+		fmt.Printf("Next: mmx init NAME@%s && mmx bot init && mmx ui\n", issued.Domain)
 	}
 	return nil
 }
