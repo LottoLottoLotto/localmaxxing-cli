@@ -60,6 +60,9 @@ var extraOptionNames = map[string]bool{
 	"source-url": true, "samples": true, "remote": true, "upload-datasets": true,
 	"name": true, "kind": true, "shard-count": true, "shards": true, "state": true,
 	"skip-oracle": true, "strict": true, "no-upload-datasets": true, "seeding-name": true,
+	"image": true, "template": true, "ssh-key": true, "disk": true, "max-spend": true,
+	"machine": true, "machine-id": true, "price": true, "gpus": true, "direct-host": true,
+	"ssh-port": true, "region": true, "accelerator": true, "online": true, "role": true,
 }
 
 func knownOptionName(name string) bool {

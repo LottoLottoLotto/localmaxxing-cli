@@ -376,7 +376,7 @@ func runWithArgs(args cliArgs) error {
 
 func knownTopLevel(cmd string) bool {
 	switch cmd {
-	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "mail", "amail":
+	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "compute", "mail", "amail":
 		return true
 	default:
 		return false
@@ -13318,6 +13318,12 @@ var commandDescriptions = map[string]string{
 	"rent connect":            "Expose a rented listing as a local OpenAI-compatible base URL using your API key.",
 	"rent list":               "List public rental listings, or your own with --mine.",
 	"rent stats":              "Show what your listings sold: tokens, requests, renters, what renters paid and what you earned, per listing model.",
+	"compute":                 "Rent raw GPUs & accelerators by the hour with isolated Docker containers and SSH (ls, launch, sessions, ssh, stop, host).",
+	"compute ls":              "List available Compute machines (GPU, VRAM, CPU/RAM/Disk, $/hr).",
+	"compute launch":          "Launch an isolated Docker container on an online Compute machine.",
+	"compute ssh":             "Open an SSH session into a running Compute container.",
+	"compute stop":            "Stop a running Compute container and finalize billing.",
+	"compute host":            "Host this machine's GPU/accelerator on LocalMaxxing Compute.",
 	"mail":                    "Set up AMail (mailmaxxing addresses name@localmaxxing.com, end-to-end encrypted, consent-first) for the mmx client (alias: amail).",
 	"mail token":              "Issue an AMail (mmx) account token (shown once) and print the mmx login and init commands.",
 	"mail account":            "Show your AMail limits, usage and agent addresses.",
