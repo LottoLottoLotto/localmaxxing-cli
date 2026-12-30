@@ -121,12 +121,15 @@ type rentHostConfig struct {
 	TargetKey      string // bearer for forwarded renter requests (--target-key, LMX_RENT_TARGET_KEY)
 	DiscoveryKey   string // bearer for model discovery only (EMX_API_KEY)
 	Models         []string
+	// AllowOnDemand is true when --model was explicitly passed, allowing emx registered models
+	// with 0 running instances to stay online and auto-start on the first renter request.
+	AllowOnDemand  bool
 	MaxConcurrency int
 	SiteURL        string // for hints
 	DrainTimeout   time.Duration
 	BackoffBase    time.Duration
 	BackoffMax     time.Duration
-	// Target health probe while connected (defaults: every 30s, 5s timeout, 3 consecutive failures
+	// Target health probe while connected (defaults: every 15s, 5s timeout, 3 consecutive failures
 	// disconnect from the relay until the target answers again; set HealthInterval < 0 to disable).
 	HealthInterval time.Duration
 	HealthTimeout  time.Duration
@@ -414,6 +417,7 @@ func handleRentHost(args cliArgs) error {
 		Client: &http.Client{}, Status: func(event string, fields map[string]any) { printStatus(args, event, fields) },
 	}
 	cfg.Models = optValues(args, "model")
+	cfg.AllowOnDemand = len(cfg.Models) > 0
 	cfg.SharedCache = optValues(args, "shared-cache")
 	for _, l := range cfg.SharedCache {
 		if !sliceContainsString(cfg.Listings, l) {
@@ -649,9 +653,13 @@ var errRelayDrain = errors.New("relay is draining connections")
 // errTargetUnhealthy disconnects from the relay until the local model server answers again.
 var errTargetUnhealthy = errors.New("target model server is unreachable")
 
-// probeRentTarget checks whether the local OpenAI-compatible target is accepting HTTP requests.
+// probeRentTarget checks whether the local OpenAI-compatible target is up and actually serving
+// at least one hosted model. For emx gateways, `/v1/models` still returns HTTP 200 when a model
+// instance crashes or stops, so we inspect `emx.instances` (and `emx.unavailable`) to verify
+// a hosted model is genuinely ready (or startable on demand when --model was explicitly passed).
 func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
-	if strings.TrimSpace(cfg.Target) == "" {
+	base := strings.TrimRight(strings.TrimSpace(cfg.Target), "/")
+	if base == "" {
 		return nil
 	}
 	timeout := cfg.HealthTimeout
@@ -660,12 +668,12 @@ func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(cfg.Target, "/")+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+"/v1/models", nil)
 	if err != nil {
 		return err
 	}
-	if cfg.TargetKey != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.TargetKey)
+	if key := firstNonEmpty(cfg.TargetKey, cfg.DiscoveryKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	client := cfg.Client
 	if client == nil {
@@ -675,12 +683,76 @@ func probeRentTarget(ctx context.Context, cfg rentHostConfig) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 	_ = res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 400 || res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d from %s/v1/models", res.StatusCode, base)
+	}
+	if len(cfg.Models) == 0 {
 		return nil
 	}
-	return fmt.Errorf("HTTP %d from %s/v1/models", res.StatusCode, strings.TrimRight(cfg.Target, "/"))
+	var listing struct {
+		Data []struct {
+			ID  string `json:"id"`
+			EMX *struct {
+				Registered  bool   `json:"registered"`
+				Unavailable string `json:"unavailable"`
+				Instances   []struct {
+					Status string `json:"status"`
+				} `json:"instances"`
+			} `json:"emx"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &listing); err != nil {
+		return fmt.Errorf("invalid JSON from %s/v1/models: %w", base, err)
+	}
+	matched := 0
+	ready := 0
+	unhealthyReasons := []string{}
+	for _, entry := range listing.Data {
+		if !sliceContainsString(cfg.Models, entry.ID) {
+			continue
+		}
+		matched++
+		if entry.EMX == nil {
+			ready++
+			continue
+		}
+		if len(entry.EMX.Instances) > 0 {
+			hasReady := false
+			for _, inst := range entry.EMX.Instances {
+				if inst.Status == "ready" || inst.Status == "starting" {
+					hasReady = true
+					break
+				}
+			}
+			if hasReady {
+				ready++
+			} else {
+				unhealthyReasons = append(unhealthyReasons, entry.ID+" ("+entry.EMX.Instances[0].Status+")")
+			}
+			continue
+		}
+		if entry.EMX.Unavailable != "" {
+			unhealthyReasons = append(unhealthyReasons, entry.ID+" (unavailable: "+entry.EMX.Unavailable+")")
+			continue
+		}
+		if cfg.AllowOnDemand && entry.EMX.Registered {
+			ready++
+			continue
+		}
+		unhealthyReasons = append(unhealthyReasons, entry.ID+" (stopped)")
+	}
+	if ready > 0 {
+		return nil
+	}
+	if len(unhealthyReasons) > 0 {
+		return fmt.Errorf("hosted model not ready at %s: %s", base, strings.Join(unhealthyReasons, ", "))
+	}
+	if matched == 0 {
+		return fmt.Errorf("none of hosted models (%s) listed by %s/v1/models", strings.Join(cfg.Models, ", "), base)
+	}
+	return fmt.Errorf("no hosted model ready at %s", base)
 }
 
 // runRentHost keeps the agent connected until ctx is cancelled (then drains)
@@ -696,7 +768,7 @@ func runRentHost(ctx context.Context, cfg rentHostConfig) error {
 		cfg.DrainTimeout = 2 * time.Minute
 	}
 	if cfg.HealthInterval == 0 {
-		cfg.HealthInterval = 30 * time.Second
+		cfg.HealthInterval = 15 * time.Second
 	}
 	if cfg.HealthTimeout <= 0 {
 		cfg.HealthTimeout = 5 * time.Second

@@ -1268,3 +1268,112 @@ func TestRentHostDisconnectsWhenTargetUnhealthyAndReconnectsOnRecovery(t *testin
 	healthy.Store(true)
 	f.waitAgents(rentTestListing, 1)
 }
+
+// When emx stays up (HTTP 200 on /v1/models) but the underlying model instance becomes unhealthy,
+// the host must disconnect from the relay so the listing flips Offline, then reconnect once ready.
+func TestRentHostDisconnectsWhenEMXInstanceUnhealthy(t *testing.T) {
+	var status atomic.Value
+	status.Store("ready")
+	f := newRentFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"data":[{"id":%q,"emx":{"registered":true,"instances":[{"status":%q}]}}]}`, rentTestModel, status.Load().(string))
+	}))
+	cfg := f.hostConfig()
+	cfg.HealthInterval = 20 * time.Millisecond
+	cfg.HealthTimeout = 200 * time.Millisecond
+	cfg.HealthFailures = 2
+	cfg.BackoffBase = 20 * time.Millisecond
+	cfg.BackoffMax = 50 * time.Millisecond
+	f.startHost(cfg)
+
+	f.waitAgents(rentTestListing, 1)
+
+	// Model instance crashes while emx keeps returning HTTP 200 on /v1/models.
+	status.Store("unhealthy")
+	f.waitAgents(rentTestListing, 0)
+
+	// Model instance recovers -> host automatically reconnects.
+	status.Store("ready")
+	f.waitAgents(rentTestListing, 1)
+}
+
+func TestProbeRentTargetModelReadiness(t *testing.T) {
+	cases := []struct {
+		name          string
+		statusCode    int
+		body          string
+		allowOnDemand bool
+		wantErr       bool
+	}{
+		{
+			name:       "standalone serves hosted model",
+			statusCode: http.StatusOK,
+			body:       `{"data":[{"id":"qwen3.8-27b"}]}`,
+			wantErr:    false,
+		},
+		{
+			name:       "standalone serves wrong model",
+			statusCode: http.StatusOK,
+			body:       `{"data":[{"id":"other-model"}]}`,
+			wantErr:    true,
+		},
+		{
+			name:       "404 is not healthy",
+			statusCode: http.StatusNotFound,
+			body:       `not found`,
+			wantErr:    true,
+		},
+		{
+			name:       "emx instance ready",
+			statusCode: http.StatusOK,
+			body:       `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"instances":[{"status":"ready"}]}}]}`,
+			wantErr:    false,
+		},
+		{
+			name:       "emx instance unhealthy",
+			statusCode: http.StatusOK,
+			body:       `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"instances":[{"status":"unhealthy"}]}}]}`,
+			wantErr:    true,
+		},
+		{
+			name:          "emx stopped model rejected when auto-discovered",
+			statusCode:    http.StatusOK,
+			body:          `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"instances":[]}}]}`,
+			allowOnDemand: false,
+			wantErr:       true,
+		},
+		{
+			name:          "emx registered on-demand model allowed when --model explicit",
+			statusCode:    http.StatusOK,
+			body:          `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"instances":[]}}]}`,
+			allowOnDemand: true,
+			wantErr:       false,
+		},
+		{
+			name:          "emx unavailable model rejected even with --model",
+			statusCode:    http.StatusOK,
+			body:          `{"data":[{"id":"qwen3.8-27b","emx":{"registered":true,"unavailable":"files missing","instances":[]}}]}`,
+			allowOnDemand: true,
+			wantErr:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			err := probeRentTarget(context.Background(), rentHostConfig{
+				Target:        srv.URL,
+				Models:        []string{"qwen3.8-27b"},
+				AllowOnDemand: tc.allowOnDemand,
+				HealthTimeout: time.Second,
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("probeRentTarget() err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
