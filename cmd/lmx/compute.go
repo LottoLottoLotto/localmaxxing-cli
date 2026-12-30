@@ -393,8 +393,9 @@ func ensureComputeNetwork() error {
 	return nil
 }
 
-// handleComputeSetupFirewall installs idempotent DOCKER-USER iptables rules blocking RFC1918
-// and link-local destinations from the lmx-compute0 bridge (allowing public internet egress only).
+// handleComputeSetupFirewall installs idempotent iptables rules blocking:
+// 1. FORWARD (DOCKER-USER): all RFC1918 + link-local LAN egress from lmx-compute0 (public internet allowed).
+// 2. INPUT: all new connections from lmx-compute0 to the host machine itself (protects host SSH, emx, etc.).
 func handleComputeSetupFirewall(_ cliArgs) error {
 	if err := ensureComputeNetwork(); err != nil {
 		return err
@@ -402,25 +403,57 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return fmt.Errorf("iptables not found on PATH: %w", err)
 	}
-	cidrs := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
-	// Ensure ESTABLISHED,RELATED return traffic is allowed before drops.
-	checkEst := exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN")
-	if checkEst.Run() != nil {
-		if out, err := exec.Command("iptables", "-I", "DOCKER-USER", "1", "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN").CombinedOutput(); err != nil {
-			return fmt.Errorf("iptables setup failed (run with sudo): %v (%s)", err, strings.TrimSpace(string(out)))
+	ensureRule := func(chain string, insertTop bool, rule ...string) error {
+		checkArgs := append([]string{"-C", chain}, rule...)
+		if exec.Command("iptables", checkArgs...).Run() == nil {
+			return nil
+		}
+		var applyArgs []string
+		if insertTop {
+			applyArgs = append([]string{"-I", chain, "1"}, rule...)
+		} else {
+			applyArgs = append([]string{"-A", chain}, rule...)
+		}
+		if out, err := exec.Command("iptables", applyArgs...).CombinedOutput(); err != nil {
+			return fmt.Errorf("iptables %s failed (run with sudo): %v (%s)", chain, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local LAN egress.
+	if err := ensureRule("DOCKER-USER", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
+		return err
+	}
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"} {
+		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP"); err != nil {
+			return err
 		}
 	}
-	for _, cidr := range cidrs {
-		chk := exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP")
-		if chk.Run() == nil {
-			continue
-		}
-		if out, err := exec.Command("iptables", "-A", "DOCKER-USER", "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
-			return fmt.Errorf("iptables drop %s failed (run with sudo): %v (%s)", cidr, err, strings.TrimSpace(string(out)))
-		}
+
+	// 2. INPUT: block container -> host bridge IP connections (allow only established return traffic).
+	if err := ensureRule("INPUT", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
+		return err
 	}
-	fmt.Printf("LAN-egress firewall active on %s (blocked RFC1918 + link-local; public internet allowed).\n", computeBridgeIfName)
+	if err := ensureRule("INPUT", false, "-i", computeBridgeIfName, "-j", "DROP"); err != nil {
+		return err
+	}
+
+	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local LAN egress AND host INPUT; public internet allowed.\n", computeBridgeIfName)
 	return nil
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 type computeStartOpts struct {
@@ -452,17 +485,21 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		return "", nil, fmt.Errorf("create workspace dir: %w", err)
 	}
+	// Write authorized_keys to a host-owned file mounted read-only (ZERO shell interpolation of sshPubKey!).
+	authKeyFile := filepath.Join(computeWorkspaceRoot, o.SessionID+".authorized_keys")
+	if err := os.WriteFile(authKeyFile, []byte(strings.TrimSpace(o.SSHPubKey)+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(wsDir)
+		return "", nil, fmt.Errorf("write authorized_keys: %w", err)
+	}
 
 	containerName := "lmx-compute-" + o.SessionID
-	// Bootstrap script injects authorized_keys and runs pubkey-only sshd in foreground.
-	bootCmd := fmt.Sprintf(
-		"export DEBIAN_FRONTEND=noninteractive && mkdir -p /root/.ssh /run/sshd /workspace && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no",
-		o.SSHPubKey,
-	)
+	// Bootstrap script contains ZERO untrusted inputs; sshd reads the read-only mounted key file.
+	bootCmd := "export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--restart", "no",
 		"--network", computeBridgeName,
 		"--security-opt", "no-new-privileges",
 		"--cap-drop", "ALL",
@@ -475,11 +512,13 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"--cap-add", "SYS_CHROOT",
 		"--cap-add", "AUDIT_WRITE",
 		"--pids-limit", "512",
+		"--ulimit", "nofile=65536:65536",
 		"--cpus", strconv.Itoa(max(1, o.CPUCores)),
 		"--memory", fmt.Sprintf("%dg", max(1, o.RAMGb)),
 		"--memory-swap", fmt.Sprintf("%dg", max(1, o.RAMGb)),
 		"--shm-size", fmt.Sprintf("%dg", max(1, o.ShmGb)),
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
+		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
 		"-v", wsDir + ":/workspace:rw",
 		"-w", "/workspace",
 		"-p", fmt.Sprintf("%d:22", o.SSHPort),
@@ -528,6 +567,7 @@ func stopComputeContainer(containerID, sessionID string) {
 	}
 	if sessionID != "" {
 		_ = os.RemoveAll(filepath.Join(computeWorkspaceRoot, sessionID))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 	}
 }
 
@@ -603,6 +643,7 @@ func handleComputeHost(args cliArgs) error {
 
 	var activeSessionID string
 	var activeContainerID string
+	var activeDiskLimitBytes int64
 	var leaseExpiresAt time.Time
 
 	hbURL := apiURL(args) + "/api/compute/machines/" + url.PathEscape(machineID) + "/heartbeat"
@@ -625,6 +666,26 @@ func handleComputeHost(args cliArgs) error {
 			stopComputeContainer(activeContainerID, activeSessionID)
 			activeContainerID = ""
 			activeSessionID = ""
+			activeDiskLimitBytes = 0
+		}
+		// Enforce workspace disk quota watchdog.
+		if activeContainerID != "" && activeDiskLimitBytes > 0 {
+			used := dirSizeBytes(filepath.Join(computeWorkspaceRoot, activeSessionID))
+			if used > activeDiskLimitBytes {
+				fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, activeDiskLimitBytes, activeSessionID)
+				stopComputeContainer(activeContainerID, activeSessionID)
+				_, _ = sendHeartbeat(map[string]any{
+					"sessionUpdate": map[string]any{
+						"sessionId":     activeSessionID,
+						"status":        "FAILED",
+						"failureReason": "disk_quota_exceeded",
+					},
+				})
+				activeContainerID = ""
+				activeSessionID = ""
+				activeDiskLimitBytes = 0
+				leaseExpiresAt = time.Time{}
+			}
 		}
 
 		res, err := sendHeartbeat(map[string]any{"status": "ONLINE"})
@@ -675,6 +736,7 @@ func handleComputeHost(args cliArgs) error {
 					} else {
 						activeSessionID = sid
 						activeContainerID = cid
+						activeDiskLimitBytes = int64(diskReq) * 1024 * 1024 * 1024
 						leaseExpiresAt = time.Now().Add(5 * time.Minute)
 						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
 						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], sshPort, hostAddr)
