@@ -30,11 +30,13 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeStop(args)
 	case "host":
 		return handleComputeHost(args)
+	case "setup-firewall":
+		return handleComputeSetupFirewall(args)
 	}
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, sessions, ssh, stop, or host."},
+		[]string{"Use lmx compute ls, launch, sessions, ssh, stop, host, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -349,24 +351,119 @@ func detectLocalComputeSpecs() detectedHostSpecs {
 	return specs
 }
 
-func startComputeContainer(sessionID, dockerImage, sshPubKey, gpus, acceleratorType string, sshPort int) (string, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return "", fmt.Errorf("docker not found on PATH: %w", err)
+const (
+	computeBridgeName    = "lmx-compute"
+	computeBridgeIfName  = "lmx-compute0"
+	computeWorkspaceRoot = "/tmp/lmx-compute-workspaces"
+)
+
+// reserveHostHeadroom leaves RAM and CPU cores for the host OS so a renter OOM or CPU peg
+// never takes down the host machine.
+func allocatablePodResources(specs detectedHostSpecs, overrideCores, overrideRAMGb int) (cores int, ramGb int, shmGb int) {
+	if overrideCores > 0 {
+		cores = min(overrideCores, max(1, specs.CPUCores-1))
+	} else {
+		reserveCores := max(2, specs.CPUCores/8)
+		cores = max(1, specs.CPUCores-reserveCores)
 	}
-	if out, err := exec.Command("docker", "pull", dockerImage).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	if overrideRAMGb > 0 {
+		ramGb = min(overrideRAMGb, max(1, specs.RAMGb-2))
+	} else {
+		reserveRAM := max(4, specs.RAMGb/8)
+		ramGb = max(2, specs.RAMGb-reserveRAM)
+	}
+	shmGb = max(1, min(16, ramGb/4))
+	return cores, ramGb, shmGb
+}
+
+func ensureComputeNetwork() error {
+	if err := exec.Command("docker", "network", "inspect", computeBridgeName).Run(); err == nil {
+		return nil
+	}
+	out, err := exec.Command(
+		"docker", "network", "create",
+		"--driver", "bridge",
+		"--opt", "com.docker.network.bridge.name="+computeBridgeIfName,
+		"--opt", "com.docker.network.bridge.enable_icc=false",
+		computeBridgeName,
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("create docker network %s: %v (%s)", computeBridgeName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// handleComputeSetupFirewall installs idempotent DOCKER-USER iptables rules blocking RFC1918
+// and link-local destinations from the lmx-compute0 bridge (allowing public internet egress only).
+func handleComputeSetupFirewall(_ cliArgs) error {
+	if err := ensureComputeNetwork(); err != nil {
+		return err
+	}
+	if _, err := exec.LookPath("iptables"); err != nil {
+		return fmt.Errorf("iptables not found on PATH: %w", err)
+	}
+	cidrs := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
+	// Ensure ESTABLISHED,RELATED return traffic is allowed before drops.
+	checkEst := exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN")
+	if checkEst.Run() != nil {
+		if out, err := exec.Command("iptables", "-I", "DOCKER-USER", "1", "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN").CombinedOutput(); err != nil {
+			return fmt.Errorf("iptables setup failed (run with sudo): %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	for _, cidr := range cidrs {
+		chk := exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP")
+		if chk.Run() == nil {
+			continue
+		}
+		if out, err := exec.Command("iptables", "-A", "DOCKER-USER", "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
+			return fmt.Errorf("iptables drop %s failed (run with sudo): %v (%s)", cidr, err, strings.TrimSpace(string(out)))
+		}
+	}
+	fmt.Printf("LAN-egress firewall active on %s (blocked RFC1918 + link-local; public internet allowed).\n", computeBridgeIfName)
+	return nil
+}
+
+type computeStartOpts struct {
+	SessionID       string
+	DockerImage     string
+	SSHPubKey       string
+	GPUs            string
+	AcceleratorType string
+	SSHPort         int
+	ExposedPorts    []int
+	CPUCores        int
+	RAMGb           int
+	ShmGb           int
+	DiskGb          int
+}
+
+func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[string]string, err error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", nil, fmt.Errorf("docker not found on PATH: %w", err)
+	}
+	if err := ensureComputeNetwork(); err != nil {
+		return "", nil, err
+	}
+	if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
+		return "", nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	containerName := "lmx-compute-" + sessionID
+	wsDir := filepath.Join(computeWorkspaceRoot, o.SessionID)
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		return "", nil, fmt.Errorf("create workspace dir: %w", err)
+	}
+
+	containerName := "lmx-compute-" + o.SessionID
 	// Bootstrap script injects authorized_keys and runs pubkey-only sshd in foreground.
 	bootCmd := fmt.Sprintf(
-		"export DEBIAN_FRONTEND=noninteractive && mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no",
-		sshPubKey,
+		"export DEBIAN_FRONTEND=noninteractive && mkdir -p /root/.ssh /run/sshd /workspace && chmod 700 /root/.ssh && printf '%%s\\n' %q > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && (command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && ssh-keygen -A >/dev/null 2>&1 && exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no",
+		o.SSHPubKey,
 	)
 
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--network", computeBridgeName,
 		"--security-opt", "no-new-privileges",
 		"--cap-drop", "ALL",
 		"--cap-add", "CHOWN",
@@ -378,23 +475,43 @@ func startComputeContainer(sessionID, dockerImage, sshPubKey, gpus, acceleratorT
 		"--cap-add", "SYS_CHROOT",
 		"--cap-add", "AUDIT_WRITE",
 		"--pids-limit", "512",
-		"-p", fmt.Sprintf("%d:22", sshPort),
+		"--cpus", strconv.Itoa(max(1, o.CPUCores)),
+		"--memory", fmt.Sprintf("%dg", max(1, o.RAMGb)),
+		"--memory-swap", fmt.Sprintf("%dg", max(1, o.RAMGb)),
+		"--shm-size", fmt.Sprintf("%dg", max(1, o.ShmGb)),
+		"--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
+		"-v", wsDir + ":/workspace:rw",
+		"-w", "/workspace",
+		"-p", fmt.Sprintf("%d:22", o.SSHPort),
 	}
-	if acceleratorType == "cuda" {
-		dockerArgs = append(dockerArgs, "--gpus", gpus)
-	} else if acceleratorType == "tenstorrent" {
+	webURLs = map[string]string{}
+	for _, p := range o.ExposedPorts {
+		if p == 22 || p < 1024 || p > 60000 {
+			continue
+		}
+		hostPort := 20000 + p
+		if hostPort > 65000 {
+			continue
+		}
+		dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%d:%d", hostPort, p))
+		webURLs[strconv.Itoa(p)] = fmt.Sprintf("http://127.0.0.1:%d", hostPort)
+	}
+	if o.AcceleratorType == "cuda" {
+		dockerArgs = append(dockerArgs, "--gpus", o.GPUs)
+	} else if o.AcceleratorType == "tenstorrent" {
 		dockerArgs = append(dockerArgs, "--device", "/dev/tenstorrent:/dev/tenstorrent")
 	}
-	dockerArgs = append(dockerArgs, dockerImage, "sh", "-c", bootCmd)
+	dockerArgs = append(dockerArgs, o.DockerImage, "sh", "-c", bootCmd)
 
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("docker", dockerArgs...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
+		_ = os.RemoveAll(wsDir)
+		return "", nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimSpace(stdout.String()), webURLs, nil
 }
 
 func computeStringField(m map[string]any, key string) string {
@@ -405,11 +522,13 @@ func computeStringField(m map[string]any, key string) string {
 	return s
 }
 
-func stopComputeContainer(containerID string) {
-	if containerID == "" {
-		return
+func stopComputeContainer(containerID, sessionID string) {
+	if containerID != "" {
+		_ = exec.Command("docker", "rm", "-f", containerID).Run()
 	}
-	_ = exec.Command("docker", "rm", "-f", containerID).Run()
+	if sessionID != "" {
+		_ = os.RemoveAll(filepath.Join(computeWorkspaceRoot, sessionID))
+	}
 }
 
 func handleComputeHost(args cliArgs) error {
@@ -418,6 +537,9 @@ func handleComputeHost(args cliArgs) error {
 		return missingAPIKey("lmx compute host needs your LocalMaxxing API key.")
 	}
 	specs := detectLocalComputeSpecs()
+	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
+	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
+	allocCores, allocRAM, allocShm := allocatablePodResources(specs, overrideCores, overrideRAM)
 	title := firstNonEmpty(opt(args, "title"), fmt.Sprintf("%dx %s (%d GB)", specs.GPUCount, specs.GPUModel, specs.VRAMGb))
 	price := 0.25
 	if p := opt(args, "price"); p != "" {
@@ -443,8 +565,8 @@ func handleComputeHost(args cliArgs) error {
 			"gpuCount":        specs.GPUCount,
 			"vramGb":          specs.VRAMGb,
 			"acceleratorType": specs.AcceleratorType,
-			"cpuCores":        specs.CPUCores,
-			"ramGb":           specs.RAMGb,
+			"cpuCores":        allocCores,
+			"ramGb":           allocRAM,
 			"diskGb":          specs.DiskGb,
 			"pricePerHourUsd": price,
 			"isolationTier":   "docker",
@@ -500,7 +622,7 @@ func handleComputeHost(args cliArgs) error {
 		// Enforce local lease TTL if we lose server contact while hosting a container.
 		if activeContainerID != "" && !leaseExpiresAt.IsZero() && time.Now().After(leaseExpiresAt) {
 			fmt.Printf("[lease expired] stopping container %s\n", activeContainerID)
-			stopComputeContainer(activeContainerID)
+			stopComputeContainer(activeContainerID, activeSessionID)
 			activeContainerID = ""
 			activeSessionID = ""
 		}
@@ -514,9 +636,33 @@ func handleComputeHost(args cliArgs) error {
 				sid := computeStringField(action, "sessionId")
 				img := computeStringField(action, "dockerImage")
 				pub := computeStringField(action, "sshPublicKey")
+				var exposed []int
+				if rawPorts, ok := action["exposedPorts"].([]any); ok {
+					for _, rp := range rawPorts {
+						if n, ok := rp.(float64); ok && n > 0 {
+							exposed = append(exposed, int(n))
+						}
+					}
+				}
+				diskReq := specs.DiskGb
+				if d, ok := action["diskGb"].(float64); ok && d > 0 {
+					diskReq = int(d)
+				}
 				if sid != "" && sid != activeSessionID {
-					fmt.Printf("[start] provisioning session %s (%s)...\n", sid, img)
-					cid, startErr := startComputeContainer(sid, img, pub, gpus, specs.AcceleratorType, sshPort)
+					fmt.Printf("[start] provisioning session %s (%s · %dc/%dG RAM/%dG shm)...\n", sid, img, allocCores, allocRAM, allocShm)
+					cid, webURLs, startErr := startComputeContainer(computeStartOpts{
+						SessionID:       sid,
+						DockerImage:     img,
+						SSHPubKey:       pub,
+						GPUs:            gpus,
+						AcceleratorType: specs.AcceleratorType,
+						SSHPort:         sshPort,
+						ExposedPorts:    exposed,
+						CPUCores:        allocCores,
+						RAMGb:           allocRAM,
+						ShmGb:           allocShm,
+						DiskGb:          diskReq,
+					})
 					if startErr != nil {
 						fmt.Fprintf(os.Stderr, "[start] failed: %v\n", startErr)
 						_, _ = sendHeartbeat(map[string]any{
@@ -532,22 +678,24 @@ func handleComputeHost(args cliArgs) error {
 						leaseExpiresAt = time.Now().Add(5 * time.Minute)
 						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
 						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], sshPort, hostAddr)
-						_, _ = sendHeartbeat(map[string]any{
-							"sessionUpdate": map[string]any{
-								"sessionId":   sid,
-								"status":      "RUNNING",
-								"containerId": cid,
-								"sshHost":     hostAddr,
-								"sshPort":     sshPort,
-							},
-						})
+						update := map[string]any{
+							"sessionId":   sid,
+							"status":      "RUNNING",
+							"containerId": cid,
+							"sshHost":     hostAddr,
+							"sshPort":     sshPort,
+						}
+						if len(webURLs) > 0 {
+							update["webUrls"] = webURLs
+						}
+						_, _ = sendHeartbeat(map[string]any{"sessionUpdate": update})
 					}
 				}
 			case "stop":
 				sid := computeStringField(action, "sessionId")
 				cid := firstNonEmpty(computeStringField(action, "containerId"), activeContainerID)
 				fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
-				stopComputeContainer(cid)
+				stopComputeContainer(cid, sid)
 				activeContainerID = ""
 				activeSessionID = ""
 				leaseExpiresAt = time.Time{}
@@ -570,7 +718,7 @@ func handleComputeHost(args cliArgs) error {
 		case <-sigCh:
 			fmt.Println("\nShutting down compute host...")
 			if activeContainerID != "" {
-				stopComputeContainer(activeContainerID)
+				stopComputeContainer(activeContainerID, activeSessionID)
 				_, _ = sendHeartbeat(map[string]any{
 					"status": "OFFLINE",
 					"sessionUpdate": map[string]any{
