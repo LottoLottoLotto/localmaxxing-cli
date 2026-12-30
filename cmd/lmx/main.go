@@ -1851,6 +1851,7 @@ func detectInferenceEngines(args cliArgs) []detectedEngine {
 		detectSGLang(args),
 		detectOllama(args),
 		detectLocalAI(args),
+		detectTensorFold(args),
 	}
 	installed := []detectedEngine{}
 	for _, engine := range engines {
@@ -1938,6 +1939,20 @@ func detectLocalAI(args cliArgs) detectedEngine {
 	return engine
 }
 
+// TensorFold (github.com/ashhart/TensorFold) installs a single `tensorfold` Zig binary with an OpenAI-compatible API on :8080.
+func detectTensorFold(args cliArgs) detectedEngine {
+	binaries := map[string]string{}
+	if path, ok := lookupExecutable("tensorfold"); ok {
+		binaries["tensorfold"] = path
+	}
+	engine := detectedEngine{Name: "tensorfold", Installed: len(binaries) > 0, Binaries: binaries}
+	if engine.Installed {
+		engine.ServerCommand = localServerCommand("tensorfold", args)
+		engine.Notes = append(engine.Notes, "TensorFold is detected for serving; benchmark with --mode remote --engine tensorfold --base-url http://localhost:8080.")
+	}
+	return engine
+}
+
 func lookupExecutable(name string) (string, bool) {
 	if name == "" {
 		return "", false
@@ -2016,6 +2031,17 @@ func localServerCommand(engineName string, args cliArgs) string {
 		if port := opt(args, "port"); port != "" {
 			appendShellArg(&cmd, "--address", firstNonEmpty(opt(args, "host"), "127.0.0.1")+":"+port)
 		}
+		appendExtraArgs(&cmd, opt(args, "extra-server-args"))
+		return strings.Join(cmd, " ")
+	case "tensorfold":
+		bin := shellQuote(firstNonEmpty(opt(args, "server-bin"), "tensorfold"))
+		modelRef := firstNonEmpty(opt(args, "model-path"), model)
+		if modelRef == "" {
+			cmd := []string{bin, "start"}
+			appendExtraArgs(&cmd, opt(args, "extra-server-args"))
+			return strings.Join(cmd, " ")
+		}
+		cmd := []string{bin, "serve", "--model", shellQuote(modelRef), "--host", shellQuote(firstNonEmpty(opt(args, "host"), "127.0.0.1")), "--port", shellQuote(firstNonEmpty(opt(args, "port"), "8080"))}
 		appendExtraArgs(&cmd, opt(args, "extra-server-args"))
 		return strings.Join(cmd, " ")
 	default:
@@ -8586,6 +8612,8 @@ func normalizeEngineName(value string) string {
 		return "localai"
 	case "ttmx", "tenstorrentmaxxing", "tenstorrent-maxxing", "tenstorrent maxxing":
 		return "ttmx"
+	case "tensorfold", "tensor-fold", "tensor fold":
+		return "tensorfold"
 	case "":
 		return ""
 	default:
