@@ -178,7 +178,7 @@ func handleComputeLaunch(args cliArgs) error {
 	}
 	machineID := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, 2))
 	if machineID == "" {
-		return cliError{"missing_argument", "Usage: lmx compute launch <machineId> [--template pytorch-cuda | --image IMG] [--ssh-key PATH]", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute launch <machineId> [--template pytorch-cuda | --image IMG] [--ports 22,8888] [--ssh-key PATH]", nil, nil}
 	}
 	pubKey, err := readDefaultSSHPubKey(opt(args, "ssh-key"))
 	if err != nil {
@@ -201,6 +201,15 @@ func handleComputeLaunch(args cliArgs) error {
 	if ms := opt(args, "max-spend"); ms != "" {
 		if v, err := strconv.ParseFloat(ms, 64); err == nil && v > 0 {
 			body["maxSpendUsd"] = v
+		}
+	}
+	if portsOpt := opt(args, "ports"); portsOpt != "" {
+		ports, err := parseComputePorts(portsOpt)
+		if err != nil {
+			return cliError{"invalid_argument", err.Error(), nil, nil}
+		}
+		if len(ports) > 0 {
+			body["exposedPorts"] = ports
 		}
 	}
 
@@ -534,6 +543,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' | sed \"s/'/'\\\\''/g; s/=/='/; s/$/'/; s/^/export /\" > /etc/profile.d/lmx-env.sh && " +
 		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' > /etc/environment && " +
 		"grep -q 'cd /workspace' /root/.bashrc 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.bashrc && " +
+		"grep -q 'cd /workspace' /root/.profile 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.profile && " +
 		"(command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
 		"ssh-keygen -A >/dev/null 2>&1 && " +
 		jupyterCmd +
@@ -600,6 +610,26 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		return "", nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), webURLs, nil
+}
+
+func parseComputePorts(raw string) ([]int, error) {
+	seen := map[int]bool{}
+	var ports []int
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		p, err := strconv.Atoi(s)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid port %q in --ports (must be 1-65535)", s)
+		}
+		if !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+	return ports, nil
 }
 
 func randomHex16() string {
@@ -745,9 +775,7 @@ func handleComputeHost(args cliArgs) error {
 		prepullComputeImages(imgs)
 	}
 
-	fmt.Printf("Hosting compute on %s (heartbeat every 10s; Ctrl+C to stop)...\n", apiURL(args))
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; Ctrl+C to stop)...\n", apiURL(args))
 
 	for {
 		// Enforce local lease TTL if we lose server contact while hosting a container.
@@ -867,6 +895,10 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 
+		pollInterval := 3 * time.Second
+		if activeContainerID != "" {
+			pollInterval = 10 * time.Second
+		}
 		select {
 		case <-sigCh:
 			fmt.Println("\nShutting down compute host...")
@@ -883,7 +915,7 @@ func handleComputeHost(args cliArgs) error {
 				_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			}
 			return nil
-		case <-ticker.C:
+		case <-time.After(pollInterval):
 		}
 	}
 }

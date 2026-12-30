@@ -11,6 +11,7 @@ import (
 
 func TestComputeListAndLaunch(t *testing.T) {
 	var launchedMachine string
+	var launchedPorts []any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -29,6 +30,7 @@ func TestComputeListAndLaunch(t *testing.T) {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			launchedMachine, _ = body["machineId"].(string)
+			launchedPorts, _ = body["exposedPorts"].([]any)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"session": map[string]any{
@@ -51,11 +53,14 @@ func TestComputeListAndLaunch(t *testing.T) {
 		t.Fatalf("handleCompute ls failed: %v", err)
 	}
 
-	launchArgs := parseArgs([]string{"compute", "launch", "cm_test1", "--api-url", srv.URL, "--api-key", "bhk_test123", "--ssh-key", keyFile, "--template", "unsloth"})
+	launchArgs := parseArgs([]string{"compute", "launch", "cm_test1", "--api-url", srv.URL, "--api-key", "bhk_test123", "--ssh-key", keyFile, "--template", "unsloth", "--ports", "22,8888,8000,8888"})
 	if err := handleCompute("launch", launchArgs); err != nil {
 		t.Fatalf("handleCompute launch failed: %v", err)
 	}
 	if launchedMachine != "cm_test1" {
 		t.Fatalf("expected machine cm_test1, got %q", launchedMachine)
+	}
+	if len(launchedPorts) != 3 || launchedPorts[0] != float64(22) || launchedPorts[1] != float64(8888) || launchedPorts[2] != float64(8000) {
+		t.Fatalf("expected exposedPorts [22 8888 8000], got %#v", launchedPorts)
 	}
 }
