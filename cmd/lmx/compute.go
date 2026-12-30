@@ -442,18 +442,20 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 	return nil
 }
 
-func dirSizeBytes(root string) int64 {
-	var total int64
-	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
-		}
-		return nil
-	})
-	return total
+func containerWorkspaceBytes(containerID string) int64 {
+	if containerID == "" {
+		return 0
+	}
+	out, err := exec.Command("docker", "exec", containerID, "du", "-sb", "/workspace").Output()
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return 0
+	}
+	n, _ := strconv.ParseInt(fields[0], 10, 64)
+	return n
 }
 
 type computeStartOpts struct {
@@ -482,14 +484,19 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		return "", nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	wsDir := filepath.Join(computeWorkspaceRoot, o.SessionID)
-	if err := os.MkdirAll(wsDir, 0o700); err != nil {
-		return "", nil, fmt.Errorf("create workspace dir: %w", err)
+	if err := os.MkdirAll(computeWorkspaceRoot, 0o700); err != nil {
+		return "", nil, fmt.Errorf("create compute state dir: %w", err)
+	}
+	// Use a Docker named volume for /workspace so `docker volume rm -f` cleanly wipes
+	// root-owned files created inside the container without requiring sudo on the host.
+	volName := "lmx-ws-" + o.SessionID
+	if out, err := exec.Command("docker", "volume", "create", volName).CombinedOutput(); err != nil {
+		return "", nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	// Write authorized_keys to a host-owned file mounted read-only (ZERO shell interpolation of sshPubKey!).
 	authKeyFile := filepath.Join(computeWorkspaceRoot, o.SessionID+".authorized_keys")
 	if err := os.WriteFile(authKeyFile, []byte(strings.TrimSpace(o.SSHPubKey)+"\n"), 0o600); err != nil {
-		_ = os.RemoveAll(wsDir)
+		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 		return "", nil, fmt.Errorf("write authorized_keys: %w", err)
 	}
 
@@ -552,7 +559,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"--shm-size", fmt.Sprintf("%dg", max(1, o.ShmGb)),
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
 		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
-		"-v", wsDir + ":/workspace:rw",
+		"-v", volName + ":/workspace:rw",
 		"-w", "/workspace",
 		"-p", fmt.Sprintf("%d:22", o.SSHPort),
 	}
@@ -585,7 +592,8 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		_ = os.RemoveAll(wsDir)
+		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		_ = os.Remove(authKeyFile)
 		return "", nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), webURLs, nil
@@ -613,7 +621,7 @@ func stopComputeContainer(containerID, sessionID string) {
 		_ = exec.Command("docker", "rm", "-f", containerID).Run()
 	}
 	if sessionID != "" {
-		_ = os.RemoveAll(filepath.Join(computeWorkspaceRoot, sessionID))
+		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 	}
 }
@@ -724,7 +732,7 @@ func handleComputeHost(args cliArgs) error {
 		}
 		// Enforce workspace disk quota watchdog.
 		if activeContainerID != "" && activeDiskLimitBytes > 0 {
-			used := dirSizeBytes(filepath.Join(computeWorkspaceRoot, activeSessionID))
+			used := containerWorkspaceBytes(activeContainerID)
 			if used > activeDiskLimitBytes {
 				fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, activeDiskLimitBytes, activeSessionID)
 				stopComputeContainer(activeContainerID, activeSessionID)
