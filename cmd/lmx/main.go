@@ -2041,7 +2041,9 @@ func localServerCommand(engineName string, args cliArgs) string {
 			appendExtraArgs(&cmd, opt(args, "extra-server-args"))
 			return strings.Join(cmd, " ")
 		}
-		cmd := []string{bin, "serve", "--model", shellQuote(modelRef), "--host", shellQuote(firstNonEmpty(opt(args, "host"), "127.0.0.1")), "--port", shellQuote(firstNonEmpty(opt(args, "port"), "8080"))}
+		cmd := []string{bin, "serve", shellQuote(modelRef), "--host", shellQuote(firstNonEmpty(opt(args, "host"), "127.0.0.1")), "--port", shellQuote(firstNonEmpty(opt(args, "port"), "8080"))}
+		appendShellArg(&cmd, "--name", firstNonEmpty(opt(args, "served-model"), opt(args, "model-name")))
+		appendShellArg(&cmd, "--context", opt(args, "context-length"))
 		appendExtraArgs(&cmd, opt(args, "extra-server-args"))
 		return strings.Join(cmd, " ")
 	default:
