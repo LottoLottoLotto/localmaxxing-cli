@@ -535,7 +535,7 @@ func gatewayStatus(args cliArgs, base string) error {
 // ── Routing lmx's own traffic through the gateway ───────────────────────────
 
 // gatewayEngineNames maps emx engine ids to LocalMaxxing engine names.
-var gatewayEngineNames = map[string]string{"llama.cpp": "llama.cpp", "vllm": "vllm", "tt-vllm": "vllm", "sglang": "sglang", "strata": "strata", "tensorfold": "tensorfold"}
+var gatewayEngineNames = map[string]string{"llama.cpp": "llama.cpp", "vllm": "vllm", "tt-vllm": "vllm", "sglang": "sglang", "strata": "strata", "tensorfold": "tensorfold", "tundra": "tundra"}
 
 // gatewayModelFor picks the gateway model that serves hfID: a registered
 // model named like it, or one whose source is that repository (or its HF

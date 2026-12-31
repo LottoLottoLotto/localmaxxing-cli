@@ -21,7 +21,7 @@ var listedEngines = map[string]string{
 	"mlc-llm": "MLC-LLM", "tgi": "TGI", "hipfire": "hipfire", "tinygrad": "tinygrad",
 	"atlas": "Atlas Inference", "lucebox": "Lucebox", "dwarfstar": "DwarfStar (antriez/ds4)",
 	"ember": "Ember", "tqllm": "TQLLM", "strata": "Strata", "loculus-core": "Loculus Core",
-	"e": "e (Actual Computer)", "localai": "LocalAI", "ttmx": "TenstorrentMaxxing", "tensorfold": "TensorFold", customEngineID: "Custom / other",
+	"e": "e (Actual Computer)", "localai": "LocalAI", "ttmx": "TenstorrentMaxxing", "tensorfold": "TensorFold", "tundra": "Tundra", customEngineID: "Custom / other",
 }
 
 // Same rules as the site's lib/customEngine.ts; the server enforces them too.

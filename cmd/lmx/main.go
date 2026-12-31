@@ -4059,9 +4059,10 @@ func engineProvenance(engineName string, args cliArgs) (version, repository, bui
 	return version, repository, build, commit, nil
 }
 
-// strataEngineVersion reads the version a Strata server reports in /props
-// ("build_info": "Strata 0.1.44"); empty when it is unavailable.
-func strataEngineVersion(baseURL, apiKey string) string {
+// strataEngineVersion reads the version a Strata server, or one of its fork
+// Tundra, reports in /props ("build_info": "Strata 0.1.44", "Tundra 0.3.0");
+// empty when it is unavailable.
+func strataEngineVersion(product, baseURL, apiKey string) string {
 	if baseURL == "" {
 		return ""
 	}
@@ -4070,7 +4071,7 @@ func strataEngineVersion(baseURL, apiKey string) string {
 		return ""
 	}
 	build := strings.TrimSpace(stringValue(asObject(value)["build_info"]))
-	if version, ok := strings.CutPrefix(build, "Strata "); ok {
+	if version, ok := strings.CutPrefix(build, product+" "); ok {
 		return strings.TrimSpace(version)
 	}
 	return ""
@@ -4103,6 +4104,8 @@ func canonicalEngineRepository(engineName string) string {
 		return "https://github.com/Niko1221/Strata"
 	case "localai":
 		return "https://github.com/mudler/LocalAI"
+	case "tundra":
+		return "https://github.com/alesha-pro/Tundra"
 	default:
 		return ""
 	}
@@ -5483,7 +5486,9 @@ func benchmarkPayloadFromFlags(engine string, args cliArgs) (map[string]any, err
 	if engineVersion == "" && mode == "remote" && !hasFlag(args, "dry-run") {
 		switch engineName {
 		case "strata":
-			engineVersion = strataEngineVersion(opt(args, "base-url"), modelAPIKey(args))
+			engineVersion = strataEngineVersion("Strata", opt(args, "base-url"), modelAPIKey(args))
+		case "tundra":
+			engineVersion = strataEngineVersion("Tundra", opt(args, "base-url"), modelAPIKey(args))
 		case "localai":
 			engineVersion = localAIEngineVersion(opt(args, "base-url"), modelAPIKey(args))
 		}
@@ -7938,9 +7943,9 @@ func canonicalModelAlias(name string) bool {
 }
 
 // quantCorePattern matches a single quantization token: GGUF/IQ levels
-// (Q4_K_M, Q8_0, IQ4_NL) or float formats with an optional NVIDIA/MX vendor
+// (Q4_K_M, Q8_0, IQ4_NL), Tundra's FROST levels (FROST3.5) or float formats with an optional NVIDIA/MX vendor
 // prefix (FP16, BF16, FP8, FP4, NVFP4, MXFP4, MXFP6, MXFP8).
-const quantCorePattern = `(?:IQ|Q)[0-9][A-Z0-9_]*|(?:(?:NV|MX)FP|BF|F|FP)[0-9]+`
+const quantCorePattern = `(?:IQ|Q)[0-9][A-Z0-9_]*|FROST[0-9](?:\.[0-9])?|(?:(?:NV|MX)FP|BF|F|FP)[0-9]+`
 
 var (
 	ggufShardSuffix    = regexp.MustCompile(`(?i)-\d{5}-of-\d{5}$`)
@@ -8619,6 +8624,8 @@ func normalizeEngineName(value string) string {
 		return "ttmx"
 	case "tensorfold", "tensor-fold", "tensor fold":
 		return "tensorfold"
+	case "tundra", "tundra-engine", "tundra engine":
+		return "tundra"
 	case "":
 		return ""
 	default:

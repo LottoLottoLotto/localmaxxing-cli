@@ -856,15 +856,24 @@ func TestRemoteBenchmarkPayloadSubmitsObservedRunShape(t *testing.T) {
 	}
 }
 
-// A remote Strata run records the canonical repository and the version the
+// A remote Strata or Tundra run records the canonical repository and the version the
 // server reports in /props; an explicit --engine-version still wins.
 func TestRemoteStrataRunRecordsServerVersion(t *testing.T) {
+	testRemoteRunRecordsServerVersion(t, "Strata", "strata", "https://github.com/Niko1221/Strata")
+}
+
+func TestRemoteTundraRunRecordsServerVersion(t *testing.T) {
+	testRemoteRunRecordsServerVersion(t, "Tundra", "tundra", "https://github.com/alesha-pro/Tundra")
+}
+
+func testRemoteRunRecordsServerVersion(t *testing.T, product, engine, repository string) {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
 			fmt.Fprint(w, `{"data":[{"id":"Qwen3.8-Flash-Next-IQ2_XS"}]}`)
 		case "/props":
-			fmt.Fprint(w, `{"model_alias":"Qwen3.8-Flash-Next-IQ2_XS","build_info":"Strata 0.1.44"}`)
+			fmt.Fprint(w, `{"model_alias":"Qwen3.8-Flash-Next-IQ2_XS","build_info":"`+product+` 0.1.44"}`)
 		case "/v1/chat/completions":
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hi"}}]}`)
@@ -880,15 +889,15 @@ func TestRemoteStrataRunRecordsServerVersion(t *testing.T) {
 		for key, value := range extra {
 			opts[key] = value
 		}
-		payload, err := benchmarkPayloadFromFlags("Strata", cliArgs{opts: opts, flags: map[string]bool{"quiet": true}})
+		payload, err := benchmarkPayloadFromFlags(product, cliArgs{opts: opts, flags: map[string]bool{"quiet": true}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return toBenchmarkSubmit(payload)
 	}
 	submit := run(nil)
-	if submit["engineName"] != "strata" || submit["engineRepository"] != "https://github.com/Niko1221/Strata" || submit["engineVersion"] != "0.1.44" {
-		t.Fatalf("Strata provenance = %v / %v / %v", submit["engineName"], submit["engineRepository"], submit["engineVersion"])
+	if submit["engineName"] != engine || submit["engineRepository"] != repository || submit["engineVersion"] != "0.1.44" {
+		t.Fatalf("%s provenance = %v / %v / %v", product, submit["engineName"], submit["engineRepository"], submit["engineVersion"])
 	}
 	if submit := run(map[string]string{"engine-version": "0.1.43-local"}); submit["engineVersion"] != "0.1.43-local" {
 		t.Fatalf("explicit --engine-version overridden: %v", submit["engineVersion"])
@@ -3878,14 +3887,16 @@ func TestHandleSetupsRequiresAPIKey(t *testing.T) {
 
 func TestQuantizationFromFilenameDetectsVendorFP(t *testing.T) {
 	cases := map[string]string{
-		"Qwen3-8B-NVFP4":          "NVFP4",
-		"Qwen3-30B-A3B-NVFP4":     "NVFP4",
-		"model-nvfp4.safetensors": "NVFP4",
-		"gpt-oss-20b-MXFP4.gguf":  "MXFP4",
-		"DeepSeek-R1-MXFP8":       "MXFP8",
-		"Llama-3-70B-FP8":         "FP8",
-		"model-Q4_K_M.gguf":       "Q4_K_M",
-		"plain-model":             "",
+		"Qwen3-8B-NVFP4":                             "NVFP4",
+		"Qwen3-30B-A3B-NVFP4":                        "NVFP4",
+		"model-nvfp4.safetensors":                    "NVFP4",
+		"gpt-oss-20b-MXFP4.gguf":                     "MXFP4",
+		"DeepSeek-R1-MXFP8":                          "MXFP8",
+		"Llama-3-70B-FP8":                            "FP8",
+		"model-Q4_K_M.gguf":                          "Q4_K_M",
+		"Qwen4-35B-A3B-FROST3.5-00001-of-00002.gguf": "FROST3.5",
+		"Qwen4-35B-A3B-FROST4.gguf":                  "FROST4",
+		"plain-model":                                "",
 	}
 	for in, want := range cases {
 		if got := quantizationFromFilename(in); got != want {
