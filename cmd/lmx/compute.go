@@ -321,16 +321,48 @@ func resolveComputeSSHEndpoint(args cliArgs, sessionID string) (sshHost string, 
 	return out.Session.SSHHost, out.Session.SSHPort, out.Session.Status, nil
 }
 
+func resolveSSHIdentityFlags(args cliArgs) []string {
+	if kp := strings.TrimSpace(opt(args, "ssh-key")); kp != "" {
+		priv := strings.TrimSuffix(kp, ".pub")
+		if _, err := os.Stat(priv); err == nil {
+			return []string{"-i", priv}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
+			p := filepath.Join(home, ".ssh", name)
+			if _, err := os.Stat(p); err == nil {
+				return []string{"-i", p}
+			}
+		}
+	}
+	return nil
+}
+
+func sessionKnownHostsOptions(sessionID string) []string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "localmaxxing", "compute-known-hosts")
+	_ = os.MkdirAll(dir, 0o700)
+	khFile := filepath.Join(dir, sessionID)
+	return []string{"-o", "UserKnownHostsFile=" + khFile, "-o", "StrictHostKeyChecking=accept-new"}
+}
+
 func handleComputeSSH(args cliArgs) error {
 	sessionID := positional(args, 2)
 	if sessionID == "" {
-		return cliError{"missing_argument", "Usage: lmx compute ssh <sessionId>", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute ssh <sessionId> [--ssh-key PATH]", nil, nil}
 	}
 	sshHost, sshPort, _, err := resolveComputeSSHEndpoint(args, sessionID)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("ssh", "-p", strconv.Itoa(sshPort), "-o", "StrictHostKeyChecking=accept-new", "root@"+sshHost)
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID)...)
+	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
+	sshArgs = append(sshArgs, "root@"+sshHost)
+	cmd := exec.Command("ssh", sshArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -340,14 +372,17 @@ func handleComputeSSH(args cliArgs) error {
 func handleComputeExec(args cliArgs) error {
 	sessionID := positional(args, 2)
 	if sessionID == "" || len(args.positional) < 4 {
-		return cliError{"missing_argument", "Usage: lmx compute exec <sessionId> -- <command...>", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute exec <sessionId> [--ssh-key PATH] -- <command...>", nil, nil}
 	}
 	sshHost, sshPort, _, err := resolveComputeSSHEndpoint(args, sessionID)
 	if err != nil {
 		return err
 	}
-	remoteCmd := strings.Join(args.positional[3:], " ")
-	cmd := exec.Command("ssh", "-p", strconv.Itoa(sshPort), "-o", "StrictHostKeyChecking=accept-new", "root@"+sshHost, remoteCmd)
+	remoteCmd := "[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh; cd /workspace 2>/dev/null || true; " + strings.Join(args.positional[3:], " ")
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID)...)
+	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
+	sshArgs = append(sshArgs, "root@"+sshHost, remoteCmd)
+	cmd := exec.Command("ssh", sshArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -393,7 +428,10 @@ func handleComputeSCP(args cliArgs) error {
 	if dstRemote {
 		scpDst = fmt.Sprintf("root@%s:%s", sshHost, dstPath)
 	}
-	cmd := exec.Command("scp", "-r", "-P", strconv.Itoa(sshPort), "-o", "StrictHostKeyChecking=accept-new", scpSrc, scpDst)
+	scpArgs := append([]string{"-r", "-P", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sid)...)
+	scpArgs = append(scpArgs, resolveSSHIdentityFlags(args)...)
+	scpArgs = append(scpArgs, scpSrc, scpDst)
+	cmd := exec.Command("scp", scpArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -905,6 +943,7 @@ func containerWorkspaceBytes(containerID string) int64 {
 }
 
 type computeStartOpts struct {
+	MachineID       string
 	SessionID       string
 	DockerImage     string
 	SSHPubKey       string
@@ -998,12 +1037,12 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 			jupyterToken,
 		)
 	}
-	bootCmd := "export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace /etc/profile.d && " +
-		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' | sed \"s/'/'\\\\''/g; s/=/='/; s/$/'/; s/^/export /\" > /etc/profile.d/lmx-env.sh && " +
-		"env | grep -E '^(PATH|LD_LIBRARY_PATH|CUDA|NVIDIA|CONDA|VIRTUAL_ENV|HF_|TORCH|PYTHON|LANG|LC_)=' > /etc/environment && " +
+	bootCmd := "echo '[lmx] bootstrapping container...' >&2 && export DEBIAN_FRONTEND=noninteractive && mkdir -p /run/sshd /workspace /etc/profile.d && " +
+		"env | grep -vE '^(_|SHLVL|PWD|OLDPWD|HOME|USER|LOGNAME|TERM|DEBIAN_FRONTEND|HOSTNAME)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' | sed \"s/'/'\\\\''/g; s/=/='/; s/$/'/; s/^/export /\" > /etc/profile.d/lmx-env.sh && " +
+		"env | grep -vE '^(_|SHLVL|PWD|OLDPWD|HOME|USER|LOGNAME|TERM|DEBIAN_FRONTEND|HOSTNAME)=' | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' > /etc/environment && " +
 		"grep -q 'cd /workspace' /root/.bashrc 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.bashrc && " +
 		"grep -q 'cd /workspace' /root/.profile 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.profile && " +
-		"(command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
+		"(command -v sshd >/dev/null 2>&1 || (echo '[lmx] installing openssh-server...' >&2 && apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
 		"ssh-keygen -A >/dev/null 2>&1 && " +
 		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
 		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
@@ -1026,6 +1065,9 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--label", "lmx.compute.managed=1",
+		"--label", "lmx.compute.machine=" + o.MachineID,
+		"--label", "lmx.compute.session=" + o.SessionID,
 		"--restart", "no",
 		"--network", computeBridgeName,
 		"--security-opt", "no-new-privileges",
@@ -1035,6 +1077,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"--cap-add", "FOWNER",
 		"--cap-add", "SETGID",
 		"--cap-add", "SETUID",
+		"--cap-add", "KILL",
 		"--cap-add", "NET_BIND_SERVICE",
 		"--cap-add", "SYS_CHROOT",
 		"--cap-add", "AUDIT_WRITE",
@@ -1150,8 +1193,16 @@ func saveComputeMachineID(baseURL, machineID string) {
 	}
 }
 
-func cleanupOrphanedComputeContainers() {
-	out, err := exec.Command("docker", "ps", "-a", "--filter", "name=lmx-compute-", "--format", "{{.ID}}\t{{.Names}}").Output()
+func cleanupOrphanedComputeContainers(machineID string) {
+	filterArgs := []string{
+		"ps", "-a",
+		"--filter", "label=lmx.compute.managed=1",
+	}
+	if machineID != "" {
+		filterArgs = append(filterArgs, "--filter", "label=lmx.compute.machine="+machineID)
+	}
+	filterArgs = append(filterArgs, "--format", "{{.ID}}\t{{.Label \"lmx.compute.session\"}}")
+	out, err := exec.Command("docker", filterArgs...).Output()
 	if err != nil || len(out) == 0 {
 		return
 	}
@@ -1160,10 +1211,9 @@ func cleanupOrphanedComputeContainers() {
 		if len(parts) < 2 {
 			continue
 		}
-		cid, name := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-		if strings.HasPrefix(name, "lmx-compute-") {
-			sid := strings.TrimPrefix(name, "lmx-compute-")
-			fmt.Printf("[cleanup] removing orphaned compute container %s (%s) from prior daemon run\n", name, cid)
+		cid, sid := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		if cid != "" {
+			fmt.Printf("[cleanup] removing orphaned compute pod %s (session %s) from prior daemon run\n", cid, sid)
 			stopComputeContainer(cid, sid)
 		}
 	}
@@ -1372,8 +1422,8 @@ func handleComputeHost(args cliArgs) error {
 		fmt.Printf("Resuming compute machine %s (pass --new to register a separate listing)\n", machineID)
 	}
 
-	// Clean up any orphaned lmx-compute-* containers left behind by an unclean daemon crash.
-	cleanupOrphanedComputeContainers()
+	// Clean up any orphaned managed compute pods for this machine left behind by an unclean daemon crash.
+	cleanupOrphanedComputeContainers(machineID)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -1590,6 +1640,7 @@ func handleComputeHost(args cliArgs) error {
 					slot := allocSlot()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
 					cid, webURLs, hostPorts, startErr := startComputeContainer(computeStartOpts{
+						MachineID:       machineID,
 						SessionID:       sid,
 						DockerImage:     img,
 						SSHPubKey:       pub,

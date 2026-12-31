@@ -392,7 +392,8 @@ func isBooleanOption(key string) bool {
 		"detach", "detached-child", "follow", "execute", "allow-benchmark-training",
 		"sandbox-use-sudo", "sandbox-relaxed-security", "version", "all", "compact",
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
-		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params":
+		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
+		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms":
 		return true
 	default:
 		return false
@@ -405,6 +406,10 @@ func parseArgs(argv []string) cliArgs {
 	args := cliArgs{opts: map[string]string{}, flags: map[string]bool{}, provided: map[string]bool{}, repeated: map[string][]string{}, jsonPrinted: &printed, jsonFallback: &fallback}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
+		if arg == "--" {
+			args.positional = append(args.positional, argv[i+1:]...)
+			break
+		}
 		if !strings.HasPrefix(arg, "--") {
 			args.positional = append(args.positional, arg)
 			continue

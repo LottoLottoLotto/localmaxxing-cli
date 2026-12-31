@@ -132,4 +132,17 @@ func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
 	if err := handleCompute("logs", logArgs); err != nil {
 		t.Fatalf("handleCompute logs failed: %v", err)
 	}
+
+	// 5. POSIX `--` end-of-options keeps remote flags (e.g. --query-gpu=name) out of lmx option validation.
+	execArgs := parseArgs([]string{"compute", "exec", "cs_log1", "--api-key", "bhk_test123", "--", "nvidia-smi", "--query-gpu=name"})
+	if err := validateOptionNames(execArgs); err != nil {
+		t.Fatalf("validateOptionNames after -- failed: %v", err)
+	}
+	if len(execArgs.positional) != 5 || execArgs.positional[3] != "nvidia-smi" || execArgs.positional[4] != "--query-gpu=name" {
+		t.Fatalf("unexpected execArgs.positional: %#v", execArgs.positional)
+	}
+	khOpts := sessionKnownHostsOptions("cs_log1")
+	if len(khOpts) != 4 {
+		t.Fatalf("unexpected sessionKnownHostsOptions: %#v", khOpts)
+	}
 }
