@@ -29,6 +29,8 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeList(args)
 	case "sessions":
 		return handleComputeSessions(args)
+	case "status", "get", "inspect":
+		return handleComputeStatus(args)
 	case "launch":
 		return handleComputeLaunch(args)
 	case "ssh":
@@ -51,7 +53,7 @@ func handleCompute(sub string, args cliArgs) error {
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, sessions, ssh, exec, scp, logs, stop, host, verify, or setup-firewall."},
+		[]string{"Use lmx compute ls, launch, status, sessions, ssh, exec, scp, logs, stop, host, verify, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -63,6 +65,12 @@ func handleComputeList(args cliArgs) error {
 	}
 	if acc := opt(args, "accelerator"); acc != "" {
 		qs.Set("accelerator", acc)
+	}
+	if mv := opt(args, "min-vram"); mv != "" {
+		qs.Set("minVram", mv)
+	}
+	if mp := opt(args, "max-price"); mp != "" {
+		qs.Set("maxPrice", mp)
 	}
 	if hasFlag(args, "online") {
 		qs.Set("onlineOnly", "true")
@@ -166,29 +174,169 @@ func handleComputeSessions(args cliArgs) error {
 	return nil
 }
 
-func readDefaultSSHPubKey(pathFlag string) (string, error) {
-	if pathFlag != "" {
-		b, err := os.ReadFile(pathFlag)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(b)), nil
+func managedComputeSSHKeyPath() string {
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "localmaxxing", "compute_id_ed25519")
 	}
 	home, _ := os.UserHomeDir()
-	for _, name := range []string{"id_ecdsa.pub", "id_ed25519.pub", "id_rsa.pub"} {
-		p := filepath.Join(home, ".ssh", name)
-		if b, err := os.ReadFile(p); err == nil {
-			s := strings.TrimSpace(string(b))
-			// Skip deprecated P-256 ECDSA keys (Dec 2026 NSA/NIST PQC advisory); allow P-384/P-521.
-			if strings.HasPrefix(s, "ecdsa-sha2-nistp256 ") {
-				continue
-			}
-			if s != "" {
-				return s, nil
+	return filepath.Join(home, ".config", "localmaxxing", "compute_id_ed25519")
+}
+
+// resolveDefaultComputeSSHKeyPair locates (or auto-generates when createIfMissing is true) a matching
+// (privateKeyPath, publicKeyText) pair so headless AI agents work out of the box with zero ssh-keygen setup.
+func resolveDefaultComputeSSHKeyPair(pathFlag string, createIfMissing bool) (privPath string, pubKey string, err error) {
+	if p := strings.TrimSpace(pathFlag); p != "" {
+		pubCandidate := p
+		privCandidate := strings.TrimSuffix(p, ".pub")
+		if !strings.HasSuffix(p, ".pub") {
+			if _, statErr := os.Stat(p + ".pub"); statErr == nil {
+				pubCandidate = p + ".pub"
+				privCandidate = p
 			}
 		}
+		b, readErr := os.ReadFile(pubCandidate)
+		if readErr != nil {
+			return "", "", readErr
+		}
+		if _, statErr := os.Stat(privCandidate); statErr == nil {
+			privPath = privCandidate
+		}
+		return privPath, strings.TrimSpace(string(b)), nil
 	}
-	return "", fmt.Errorf("no SSH public key found in ~/.ssh/{id_ecdsa,id_ed25519,id_rsa}.pub; pass --ssh-key PATH")
+
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".ssh", "id_ed25519"),
+		filepath.Join(home, ".ssh", "id_ecdsa"),
+		filepath.Join(home, ".ssh", "id_rsa"),
+		managedComputeSSHKeyPath(),
+	}
+	for _, priv := range candidates {
+		pubBytes, readErr := os.ReadFile(priv + ".pub")
+		if readErr != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(pubBytes))
+		// Skip deprecated P-256 ECDSA keys (Dec 2026 NSA/NIST PQC advisory); allow P-384/P-521.
+		if strings.HasPrefix(s, "ecdsa-sha2-nistp256 ") || s == "" {
+			continue
+		}
+		if _, statErr := os.Stat(priv); statErr == nil {
+			return priv, s, nil
+		}
+	}
+
+	if !createIfMissing {
+		return "", "", fmt.Errorf("no SSH keypair found in ~/.ssh or %s", managedComputeSSHKeyPath())
+	}
+
+	managedPriv := managedComputeSSHKeyPath()
+	if mkErr := os.MkdirAll(filepath.Dir(managedPriv), 0o700); mkErr != nil {
+		return "", "", fmt.Errorf("create compute ssh key dir: %w", mkErr)
+	}
+	if out, genErr := exec.Command("ssh-keygen", "-t", "ed25519", "-q", "-N", "", "-C", "lmx-agent", "-f", managedPriv).CombinedOutput(); genErr != nil {
+		return "", "", fmt.Errorf("auto-generate compute ed25519 SSH key: %v (%s)", genErr, strings.TrimSpace(string(out)))
+	}
+	_ = os.Chmod(managedPriv, 0o600)
+	pubBytes, readErr := os.ReadFile(managedPriv + ".pub")
+	if readErr != nil {
+		return "", "", fmt.Errorf("read generated public key: %w", readErr)
+	}
+	return managedPriv, strings.TrimSpace(string(pubBytes)), nil
+}
+
+func readDefaultSSHPubKey(pathFlag string) (string, error) {
+	_, pub, err := resolveDefaultComputeSSHKeyPair(pathFlag, true)
+	return pub, err
+}
+
+func handleComputeStatus(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute status needs your LocalMaxxing API key.")
+	}
+	sessionID := positional(args, 2)
+	if sessionID == "" {
+		return cliError{"missing_argument", "Usage: lmx compute status <sessionId> [--json]", nil, nil}
+	}
+	parsed, err := fetchJSON("GET", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID), key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var out struct {
+		Session struct {
+			ID            string            `json:"id"`
+			Status        string            `json:"status"`
+			DockerImage   string            `json:"dockerImage"`
+			SSHCommand    string            `json:"sshCommand"`
+			WebURLs       map[string]string `json:"webUrls"`
+			FailureReason string            `json:"failureReason"`
+			BilledSeconds int               `json:"billedSeconds"`
+			ChargedUSD    float64           `json:"chargedUsd"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	s := out.Session
+	fmt.Printf("Session:  %s\nStatus:   %s\nImage:    %s\nBilled:   $%.4f (%ds)\n", s.ID, s.Status, s.DockerImage, s.ChargedUSD, s.BilledSeconds)
+	if s.SSHCommand != "" {
+		fmt.Printf("SSH:      %s\n", s.SSHCommand)
+	}
+	for port, u := range s.WebURLs {
+		fmt.Printf("Port %s: %s\n", port, u)
+	}
+	if s.FailureReason != "" {
+		fmt.Printf("Reason:   %s\n", s.FailureReason)
+	}
+	return nil
+}
+
+func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Duration) (any, error) {
+	key := apiKey(args)
+	endpoint := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID)
+	deadline := time.Now().Add(timeout)
+	idFlags := resolveSSHIdentityFlags(args)
+	khFlags := sessionKnownHostsOptions(sessionID)
+
+	for time.Now().Before(deadline) {
+		parsed, err := fetchJSON("GET", endpoint, key, nil)
+		if err == nil {
+			raw, _ := json.Marshal(parsed)
+			var out struct {
+				Session struct {
+					Status        string `json:"status"`
+					SSHHost       string `json:"sshHost"`
+					SSHPort       int    `json:"sshPort"`
+					FailureReason string `json:"failureReason"`
+				} `json:"session"`
+			}
+			_ = json.Unmarshal(raw, &out)
+			switch out.Session.Status {
+			case "FAILED", "STOPPED":
+				reason := firstNonEmpty(out.Session.FailureReason, strings.ToLower(out.Session.Status))
+				return nil, cliError{"launch_failed", fmt.Sprintf("compute session %s %s (%s)", sessionID, out.Session.Status, reason), nil, map[string]any{"sessionId": sessionID, "status": out.Session.Status, "reason": reason}}
+			case "RUNNING":
+				if out.Session.SSHHost != "" && out.Session.SSHPort > 0 {
+					probeArgs := []string{"-p", strconv.Itoa(out.Session.SSHPort), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}
+					probeArgs = append(probeArgs, khFlags...)
+					probeArgs = append(probeArgs, idFlags...)
+					probeArgs = append(probeArgs, "root@"+out.Session.SSHHost, "true")
+					if exec.Command("ssh", probeArgs...).Run() == nil {
+						if fresh, fErr := fetchJSON("GET", endpoint, key, nil); fErr == nil {
+							return fresh, nil
+						}
+						return parsed, nil
+					}
+				}
+			}
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+	return nil, cliError{"wait_timeout", fmt.Sprintf("timed out after %s waiting for compute session %s SSH readiness", timeout, sessionID), []string{"Check boot progress with: lmx compute logs " + sessionID}, map[string]any{"sessionId": sessionID}}
 }
 
 func handleComputeLaunch(args cliArgs) error {
@@ -274,10 +422,6 @@ func handleComputeLaunch(args cliArgs) error {
 	if err != nil {
 		return err
 	}
-	if hasFlag(args, "json") {
-		printJSON(args, parsed)
-		return nil
-	}
 	raw, _ := json.Marshal(parsed)
 	var out struct {
 		Session struct {
@@ -287,6 +431,30 @@ func handleComputeLaunch(args cliArgs) error {
 		} `json:"session"`
 	}
 	_ = json.Unmarshal(raw, &out)
+
+	if hasFlag(args, "wait") && out.Session.ID != "" {
+		waitSec := 180
+		if wt := opt(args, "wait-timeout"); wt != "" {
+			if n, wErr := strconv.Atoi(wt); wErr == nil && n > 0 {
+				waitSec = n
+			}
+		}
+		if !hasFlag(args, "json") {
+			fmt.Fprintf(os.Stderr, "Waiting for session %s to finish provisioning and accept SSH...\n", out.Session.ID)
+		}
+		readyPayload, waitErr := waitForComputeSessionReady(args, out.Session.ID, time.Duration(waitSec)*time.Second)
+		if waitErr != nil {
+			return waitErr
+		}
+		parsed = readyPayload
+		raw, _ = json.Marshal(parsed)
+		_ = json.Unmarshal(raw, &out)
+	}
+
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
 	fmt.Printf("Launched compute session %s (status: %s)\n", out.Session.ID, out.Session.Status)
 	fmt.Println("Note: /workspace is ephemeral and permanently deleted on stop (back up outputs via `lmx compute scp`).")
 	if out.Session.SSHCommand != "" {
@@ -322,19 +490,9 @@ func resolveComputeSSHEndpoint(args cliArgs, sessionID string) (sshHost string, 
 }
 
 func resolveSSHIdentityFlags(args cliArgs) []string {
-	if kp := strings.TrimSpace(opt(args, "ssh-key")); kp != "" {
-		priv := strings.TrimSuffix(kp, ".pub")
-		if _, err := os.Stat(priv); err == nil {
-			return []string{"-i", priv}
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
-			p := filepath.Join(home, ".ssh", name)
-			if _, err := os.Stat(p); err == nil {
-				return []string{"-i", p}
-			}
-		}
+	priv, _, err := resolveDefaultComputeSSHKeyPair(opt(args, "ssh-key"), false)
+	if err == nil && priv != "" {
+		return []string{"-i", priv}
 	}
 	return nil
 }

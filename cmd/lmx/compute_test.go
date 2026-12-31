@@ -145,4 +145,20 @@ func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
 	if len(khOpts) != 4 {
 		t.Fatalf("unexpected sessionKnownHostsOptions: %#v", khOpts)
 	}
+
+	// 6. Auto-generates managed Ed25519 SSH keypair when running in a fresh headless agent environment with no ~/.ssh.
+	emptyDir := t.TempDir()
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(emptyDir, "cfg"))
+	priv, pub, err := resolveDefaultComputeSSHKeyPair("", true)
+	if err != nil {
+		t.Fatalf("resolveDefaultComputeSSHKeyPair auto-create failed: %v", err)
+	}
+	if priv == "" || pub == "" {
+		t.Fatalf("expected non-empty auto-generated keypair, got priv=%q pub=%q", priv, pub)
+	}
+	idFlags := resolveSSHIdentityFlags(parseArgs([]string{"compute", "exec", "cs_log1"}))
+	if len(idFlags) != 2 || idFlags[0] != "-i" || idFlags[1] != priv {
+		t.Fatalf("expected resolveSSHIdentityFlags to pick %q, got %#v", priv, idFlags)
+	}
 }

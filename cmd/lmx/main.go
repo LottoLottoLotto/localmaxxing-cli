@@ -393,7 +393,7 @@ func isBooleanOption(key string) bool {
 		"sandbox-use-sudo", "sandbox-relaxed-security", "version", "all", "compact",
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
 		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
-		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms":
+		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms", "wait":
 		return true
 	default:
 		return false
@@ -497,10 +497,7 @@ func requireOpt(args cliArgs, key string) (string, error) {
 }
 
 func apiURL(args cliArgs) string {
-	value := opt(args, "api-url")
-	if value == "" {
-		value = defaultAPIURL
-	}
+	value := firstNonEmpty(opt(args, "api-url"), strings.TrimSpace(os.Getenv("LMX_API_URL")), defaultAPIURL)
 	return strings.TrimRight(value, "/")
 }
 
