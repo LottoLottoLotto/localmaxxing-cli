@@ -185,6 +185,26 @@ func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
 		}
 	}
+
+	// 8. Tenstorrent tt-smi -s JSON parser strips UMD banner lines and maps p150a / p300 board types & thermals.
+	sampleTTSMI := []byte(`2026-12-31 | info | UMD | Creating TopologyDiscovery
+Gathering Information ━━━ 100%
+{
+  "device_info": [
+    {
+      "board_info": { "board_type": "p150a", "bus_id": "0000:01:00.0" },
+      "telemetry": { "power": " 49.0", "asic_temperature": "63.3", "fan_speed": " 42" }
+    }
+  ]
+}`)
+	snap, err := parseTTSMISnapshot(sampleTTSMI)
+	if err != nil || len(snap.DeviceInfo) != 1 {
+		t.Fatalf("parseTTSMISnapshot failed: %v %+v", err, snap)
+	}
+	modelName, perGb := tenstorrentBoardModelAndGb(snap.DeviceInfo[0].BoardInfo.BoardType)
+	if modelName != "Tenstorrent Blackhole P150" || perGb != 32 {
+		t.Fatalf("unexpected board mapping: %q %d", modelName, perGb)
+	}
 }
 
 func containsStr(haystack, needle string) bool {

@@ -718,7 +718,116 @@ type detectedHostSpecs struct {
 	DiskGb          int
 }
 
+type ttSMIDeviceInfo struct {
+	BoardInfo struct {
+		BoardType string `json:"board_type"`
+		BusID     string `json:"bus_id"`
+	} `json:"board_info"`
+	Telemetry struct {
+		Power           string `json:"power"`
+		AsicTemperature string `json:"asic_temperature"`
+		FanSpeed        string `json:"fan_speed"`
+		Aiclk           string `json:"aiclk"`
+	} `json:"telemetry"`
+}
+
+type ttSMISnapshotData struct {
+	DeviceInfo []ttSMIDeviceInfo `json:"device_info"`
+}
+
+// listTenstorrentDevNodes returns strictly numeric character device nodes (`/dev/tenstorrent/0`, `/dev/tenstorrent/1`, ...),
+// ignoring subdirectories like `/dev/tenstorrent/by-id`.
+func listTenstorrentDevNodes() []string {
+	entries, err := os.ReadDir("/dev/tenstorrent")
+	if err != nil {
+		return nil
+	}
+	var nodes []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if _, err := strconv.Atoi(name); err == nil {
+			nodes = append(nodes, filepath.Join("/dev/tenstorrent", name))
+		}
+	}
+	return nodes
+}
+
+func findTTSMIBinary() string {
+	if p, err := exec.LookPath("tt-smi"); err == nil && p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	for _, cand := range []string{
+		filepath.Join(home, ".local", "bin", "tt-smi"),
+		filepath.Join(home, ".tenstorrent-venv", "bin", "tt-smi"),
+		"/usr/local/bin/tt-smi",
+	} {
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func parseTTSMISnapshot(raw []byte) (*ttSMISnapshotData, error) {
+	s := string(raw)
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start < 0 || end <= start {
+		return nil, fmt.Errorf("no JSON object in tt-smi output")
+	}
+	var snap ttSMISnapshotData
+	if err := json.Unmarshal([]byte(s[start:end+1]), &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func runTTSMISnapshot() *ttSMISnapshotData {
+	bin := findTTSMIBinary()
+	if bin == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-s").Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	snap, err := parseTTSMISnapshot(out)
+	if err != nil {
+		return nil
+	}
+	return snap
+}
+
+func tenstorrentBoardModelAndGb(boardType string) (model string, vramGbPerAsic int) {
+	bt := strings.ToLower(strings.TrimSpace(boardType))
+	switch {
+	case strings.HasPrefix(bt, "p150"):
+		return "Tenstorrent Blackhole P150", 32
+	case strings.HasPrefix(bt, "p100"):
+		return "Tenstorrent Blackhole P100", 28
+	case strings.HasPrefix(bt, "p300"):
+		return "Tenstorrent Blackhole P300", 32
+	case strings.HasPrefix(bt, "n300"):
+		return "Tenstorrent Wormhole N300", 12
+	case strings.HasPrefix(bt, "n150"):
+		return "Tenstorrent Wormhole N150", 12
+	default:
+		return "Tenstorrent Blackhole", 32
+	}
+}
+
 func detectLocalComputeSpecs() detectedHostSpecs {
+	return detectLocalComputeSpecsFor("")
+}
+
+func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
+	pref := strings.ToLower(strings.TrimSpace(preferredAccel))
 	freeDisk := int(hostFreeDiskGb())
 	allocDisk := 50
 	if freeDisk > 5 {
@@ -733,8 +842,40 @@ func detectLocalComputeSpecs() detectedHostSpecs {
 		RAMGb:           16,
 		DiskGb:          allocDisk,
 	}
-	// Detect NVIDIA GPU via nvidia-smi
-	if out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output(); err == nil {
+
+	detectTenstorrent := func() bool {
+		ttNodes := listTenstorrentDevNodes()
+		if len(ttNodes) == 0 {
+			return false
+		}
+		model := "Tenstorrent Blackhole"
+		totalGb := len(ttNodes) * 32
+		if snap := runTTSMISnapshot(); snap != nil && len(snap.DeviceInfo) > 0 {
+			mName, perGb := tenstorrentBoardModelAndGb(snap.DeviceInfo[0].BoardInfo.BoardType)
+			model = mName
+			sumGb := 0
+			for _, d := range snap.DeviceInfo {
+				_, g := tenstorrentBoardModelAndGb(d.BoardInfo.BoardType)
+				sumGb += g
+			}
+			if sumGb > 0 {
+				totalGb = sumGb
+			} else {
+				totalGb = len(ttNodes) * perGb
+			}
+		}
+		specs.GPUModel = model
+		specs.GPUCount = len(ttNodes)
+		specs.VRAMGb = max(1, totalGb)
+		specs.AcceleratorType = "tenstorrent"
+		return true
+	}
+
+	detectCUDA := func() bool {
+		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+		if err != nil {
+			return false
+		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		var totalMB int
 		var name string
@@ -757,13 +898,24 @@ func detectLocalComputeSpecs() detectedHostSpecs {
 			specs.GPUCount = count
 			specs.VRAMGb = max(1, (totalMB+512)/1024)
 			specs.AcceleratorType = "cuda"
+			return true
 		}
-	} else if matches, _ := filepath.Glob("/dev/tenstorrent/*"); len(matches) > 0 {
-		specs.GPUModel = "Tenstorrent Blackhole"
-		specs.GPUCount = len(matches)
-		specs.VRAMGb = len(matches) * 32
-		specs.AcceleratorType = "tenstorrent"
+		return false
 	}
+
+	switch pref {
+	case "tenstorrent", "tt":
+		detectTenstorrent()
+	case "cuda", "nvidia":
+		detectCUDA()
+	case "cpu":
+		// Keep CPU defaults.
+	default:
+		if !detectCUDA() {
+			detectTenstorrent()
+		}
+	}
+
 	// Detect system RAM from /proc/meminfo
 	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
@@ -904,6 +1056,8 @@ func isApprovedComputeTemplateImage(img string) bool {
 		"ghcr.io/tenstorrent/",
 		"ghcr.io/lottolottolotto/localmaxxing-compute:",
 		"nvidia/cuda:",
+		"tt-model/",
+		"lottolabs/",
 	}
 	for _, p := range approvedPrefixes {
 		if strings.HasPrefix(low, p) {
@@ -974,30 +1128,45 @@ func measureOutboundMbps() int {
 	return mbps
 }
 
+func hostHugepagesKb() int64 {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "Hugetlb:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+					return kb
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	dockerOK := exec.Command("docker", "info").Run() == nil
+	ttHugeOK := specs.AcceleratorType != "tenstorrent" || hostHugepagesKb() >= 1024*1024
 	gpuOK := specs.AcceleratorType == "cpu" ||
 		(specs.AcceleratorType == "cuda" && exec.Command("nvidia-smi", "-L").Run() == nil) ||
-		(specs.AcceleratorType == "tenstorrent" && specs.GPUCount > 0)
-	return map[string]any{
+		(specs.AcceleratorType == "tenstorrent" && len(listTenstorrentDevNodes()) > 0 && ttHugeOK)
+	res := map[string]any{
 		"firewallActive": checkComputeFirewallActive(),
 		"dockerReady":    dockerOK,
 		"gpuReady":       gpuOK,
 		"freeDiskGb":     hostFreeDiskGb(),
 	}
+	if specs.AcceleratorType == "tenstorrent" {
+		res["hugepagesGb"] = hostHugepagesKb() / (1024 * 1024)
+	}
+	return res
 }
 
-// collectLocalGPUTelemetry queries live per-GPU temperature (°C), power (W), utilization (%), and memory (MiB)
-// via nvidia-smi for the host's private dashboard and `--max-temp` thermal safety auto-drain watchdog.
-func collectLocalGPUTelemetry() (items []map[string]any, maxTempC float64) {
-	out, err := exec.Command(
-		"nvidia-smi",
-		"--query-gpu=index,temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total,fan.speed",
-		"--format=csv,noheader,nounits",
-	).Output()
-	if err != nil || len(out) == 0 {
-		return nil, 0
-	}
+// collectLocalGPUTelemetry queries live per-GPU/ASIC temperature (°C), power (W), utilization (%), and memory (MiB)
+// via `nvidia-smi` (CUDA) or `tt-smi -s` (Tenstorrent Blackhole/Wormhole) for the host's private dashboard and `--max-temp` watchdog.
+func collectLocalGPUTelemetry(acceleratorType string) (items []map[string]any, maxTempC float64) {
 	parseOptFloat := func(s string) (float64, bool) {
 		t := strings.TrimSpace(s)
 		if t == "" || strings.Contains(strings.ToUpper(t), "N/A") {
@@ -1005,6 +1174,43 @@ func collectLocalGPUTelemetry() (items []map[string]any, maxTempC float64) {
 		}
 		v, err := strconv.ParseFloat(t, 64)
 		return v, err == nil && v >= 0
+	}
+
+	if acceleratorType == "tenstorrent" {
+		snap := runTTSMISnapshot()
+		if snap == nil {
+			return nil, 0
+		}
+		for idx, d := range snap.DeviceInfo {
+			_, perGb := tenstorrentBoardModelAndGb(d.BoardInfo.BoardType)
+			entry := map[string]any{
+				"index":      idx,
+				"memTotalMb": perGb * 1024,
+			}
+			if temp, ok := parseOptFloat(d.Telemetry.AsicTemperature); ok {
+				entry["tempC"] = temp
+				if temp > maxTempC {
+					maxTempC = temp
+				}
+			}
+			if watts, ok := parseOptFloat(d.Telemetry.Power); ok {
+				entry["powerWatts"] = watts
+			}
+			if fan, ok := parseOptFloat(d.Telemetry.FanSpeed); ok {
+				entry["fanPct"] = fan
+			}
+			items = append(items, entry)
+		}
+		return items, maxTempC
+	}
+
+	out, err := exec.Command(
+		"nvidia-smi",
+		"--query-gpu=index,temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total,fan.speed",
+		"--format=csv,noheader,nounits",
+	).Output()
+	if err != nil || len(out) == 0 {
+		return nil, 0
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		parts := strings.Split(line, ",")
@@ -1047,7 +1253,7 @@ func collectLocalGPUTelemetry() (items []map[string]any, maxTempC float64) {
 func resolveHostTargetMachineID(args cliArgs, posIdx int) (string, error) {
 	mid := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, posIdx))
 	if mid == "" {
-		mid = loadSavedComputeMachineID(apiURL(args))
+		mid = loadSavedComputeMachineID(apiURL(args), opt(args, "accelerator"))
 	}
 	if mid == "" {
 		return "", cliError{"missing_argument", "Specify a <machineId> (or run from a host directory with a saved compute machine).", []string{"Run `lmx compute stats` to list your machine IDs."}, nil}
@@ -1370,7 +1576,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	var hostFlags []string
-	for _, kv := range []string{"machine-id", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "runtime", "max-temp", "prepull-images"} {
+	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "runtime", "max-temp", "prepull-images"} {
 		if v := opt(args, kv); v != "" {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
@@ -1451,7 +1657,7 @@ func handleComputeServiceStatus(_ cliArgs) error {
 }
 
 func handleComputeVerify(args cliArgs) error {
-	specs := detectLocalComputeSpecs()
+	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
 	checks := runHostVerificationChecks(specs)
 	downMbps := measureOutboundMbps()
 	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 10
@@ -1862,9 +2068,21 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		}
 		dockerArgs = append(dockerArgs, "--gpus", gpuFlag)
 	} else if o.AcceleratorType == "tenstorrent" {
+		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, unlimited memlock,
+		// and host 1G/2M hugetlbfs mounts (`/dev/hugepages`, `/dev/hugepages-1G`) for DMA buffers.
+		dockerArgs = append(dockerArgs, "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1:-1")
+		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
+			if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
+				dockerArgs = append(dockerArgs, "-v", hp+":"+hp+":rw")
+			}
+		}
 		if len(o.GPUIndices) > 0 {
 			for _, idx := range o.GPUIndices {
 				dev := fmt.Sprintf("/dev/tenstorrent/%d", idx)
+				dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
+			}
+		} else if ttNodes := listTenstorrentDevNodes(); len(ttNodes) > 0 {
+			for _, dev := range ttNodes {
 				dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
 			}
 		} else {
@@ -1901,7 +2119,7 @@ func computeMachineStatePath() string {
 	return filepath.Join(home, ".config", "localmaxxing", "compute-machines.json")
 }
 
-func loadSavedComputeMachineID(baseURL string) string {
+func loadSavedComputeMachineID(baseURL, accel string) string {
 	b, err := os.ReadFile(computeMachineStatePath())
 	if err != nil {
 		return ""
@@ -1911,10 +2129,24 @@ func loadSavedComputeMachineID(baseURL string) string {
 		return ""
 	}
 	host, _ := os.Hostname()
-	return strings.TrimSpace(m[strings.TrimRight(baseURL, "/")+"|"+host])
+	baseKey := strings.TrimRight(baseURL, "/") + "|" + host
+	if a := strings.ToLower(strings.TrimSpace(accel)); a != "" {
+		if id := strings.TrimSpace(m[baseKey+"|"+a]); id != "" {
+			return id
+		}
+	}
+	if id := strings.TrimSpace(m[baseKey]); id != "" {
+		return id
+	}
+	for _, a := range []string{"cuda", "tenstorrent", "rocm", "cpu"} {
+		if id := strings.TrimSpace(m[baseKey+"|"+a]); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
-func saveComputeMachineID(baseURL, machineID string) {
+func saveComputeMachineID(baseURL, accel, machineID string) {
 	if machineID == "" {
 		return
 	}
@@ -1925,7 +2157,11 @@ func saveComputeMachineID(baseURL, machineID string) {
 		_ = json.Unmarshal(b, &m)
 	}
 	host, _ := os.Hostname()
-	m[strings.TrimRight(baseURL, "/")+"|"+host] = machineID
+	baseKey := strings.TrimRight(baseURL, "/") + "|" + host
+	if a := strings.ToLower(strings.TrimSpace(accel)); a != "" {
+		m[baseKey+"|"+a] = machineID
+	}
+	m[baseKey] = machineID
 	if b, err := json.MarshalIndent(m, "", "  "); err == nil {
 		_ = os.WriteFile(p, b, 0o600)
 	}
@@ -2080,7 +2316,7 @@ func handleComputeHost(args cliArgs) error {
 		}
 		maxTempLimit = n
 	}
-	specs := detectLocalComputeSpecs()
+	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
 	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
 	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
 	allocCores, allocRAM, allocShm := allocatablePodResources(specs, overrideCores, overrideRAM)
@@ -2104,7 +2340,7 @@ func handleComputeHost(args cliArgs) error {
 
 	machineID := opt(args, "machine-id")
 	if machineID == "" && !hasFlag(args, "new") {
-		if savedID := loadSavedComputeMachineID(apiURL(args)); savedID != "" {
+		if savedID := loadSavedComputeMachineID(apiURL(args), specs.AcceleratorType); savedID != "" {
 			if mineRes, err := fetchJSON("GET", apiURL(args)+"/api/compute/machines?mine=true", key, nil); err == nil {
 				raw, _ := json.Marshal(mineRes)
 				var mine struct {
@@ -2168,10 +2404,10 @@ func handleComputeHost(args cliArgs) error {
 			return fmt.Errorf("server did not return a machine ID")
 		}
 		machineID = out.Machine.ID
-		saveComputeMachineID(apiURL(args), machineID)
+		saveComputeMachineID(apiURL(args), specs.AcceleratorType, machineID)
 		fmt.Printf("Registered compute machine %s (%s · $%.2f/hr)\n", machineID, title, price)
 	} else {
-		saveComputeMachineID(apiURL(args), machineID)
+		saveComputeMachineID(apiURL(args), specs.AcceleratorType, machineID)
 		fmt.Printf("Resuming compute machine %s (pass --new to register a separate listing)\n", machineID)
 	}
 
@@ -2273,7 +2509,7 @@ func handleComputeHost(args cliArgs) error {
 		hbBody := map[string]any{
 			"status": "ONLINE",
 		}
-		if gpuTel, maxTempC := collectLocalGPUTelemetry(); len(gpuTel) > 0 {
+		if gpuTel, maxTempC := collectLocalGPUTelemetry(specs.AcceleratorType); len(gpuTel) > 0 {
 			hbBody["gpuTelemetry"] = gpuTel
 			if maxTempLimit > 0 && maxTempC >= float64(maxTempLimit) {
 				fmt.Fprintf(os.Stderr, "[thermal-guard] GPU temperature %.0f°C >= %d°C threshold; auto-draining new bookings!\n", maxTempC, maxTempLimit)
