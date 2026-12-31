@@ -186,7 +186,7 @@ func handleComputeLaunch(args cliArgs) error {
 	}
 	machineID := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, 2))
 	if machineID == "" {
-		return cliError{"missing_argument", "Usage: lmx compute launch <machineId> [--template pytorch-cuda | --image IMG] [--ports 22,8888] [--ssh-key PATH]", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute launch <machineId> [--template pytorch-cuda | --image IMG] [--block HOURS] [--ports 22,8888] [--ssh-key PATH]", nil, nil}
 	}
 	pubKey, err := readDefaultSSHPubKey(opt(args, "ssh-key"))
 	if err != nil {
@@ -210,6 +210,13 @@ func handleComputeLaunch(args cliArgs) error {
 		if v, err := strconv.ParseFloat(ms, 64); err == nil && v > 0 {
 			body["maxSpendUsd"] = v
 		}
+	}
+	if blk := opt(args, "block"); blk != "" {
+		n, err := strconv.Atoi(blk)
+		if err != nil || n < 1 || n > 720 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --block %q (must be integer hours 1-720)", blk), nil, nil}
+		}
+		body["blockHours"] = n
 	}
 	if portsOpt := opt(args, "ports"); portsOpt != "" {
 		ports, err := parseComputePorts(portsOpt)
@@ -627,6 +634,34 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	return strings.TrimSpace(stdout.String()), webURLs, nil
 }
 
+func parseComputeHourBlocks(raw string) ([]map[string]any, error) {
+	seen := map[int]bool{}
+	var blocks []map[string]any
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		hStr, pStr, ok := strings.Cut(s, ":")
+		if !ok {
+			return nil, fmt.Errorf("invalid block %q in --blocks (expected HOURS:PRICE, e.g. 4:0.85,24:4.00)", s)
+		}
+		hrs, err := strconv.Atoi(strings.TrimSpace(hStr))
+		if err != nil || hrs < 1 || hrs > 720 {
+			return nil, fmt.Errorf("invalid hours %q in --blocks (must be 1-720)", hStr)
+		}
+		price, err := strconv.ParseFloat(strings.TrimSpace(pStr), 64)
+		if err != nil || price < 0 || price > 50000 {
+			return nil, fmt.Errorf("invalid price %q in --blocks (must be 0-50000)", pStr)
+		}
+		if !seen[hrs] {
+			seen[hrs] = true
+			blocks = append(blocks, map[string]any{"hours": hrs, "priceUsd": price})
+		}
+	}
+	return blocks, nil
+}
+
 func parseComputePorts(raw string) ([]int, error) {
 	seen := map[int]bool{}
 	var ports []int
@@ -734,6 +769,15 @@ func handleComputeHost(args cliArgs) error {
 		}
 		if region != "" {
 			payload["region"] = region
+		}
+		if blocksOpt := opt(args, "blocks"); blocksOpt != "" {
+			blocks, err := parseComputeHourBlocks(blocksOpt)
+			if err != nil {
+				return cliError{"invalid_argument", err.Error(), nil, nil}
+			}
+			if len(blocks) > 0 {
+				payload["hourBlocks"] = blocks
+			}
 		}
 		if directHost != "" {
 			payload["directHost"] = directHost

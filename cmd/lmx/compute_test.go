@@ -63,4 +63,12 @@ func TestComputeListAndLaunch(t *testing.T) {
 	if len(launchedPorts) != 3 || launchedPorts[0] != float64(22) || launchedPorts[1] != float64(8888) || launchedPorts[2] != float64(8000) {
 		t.Fatalf("expected exposedPorts [22 8888 8000], got %#v", launchedPorts)
 	}
+
+	blocks, err := parseComputeHourBlocks("4:0.85, 24:4.00, 4:0.99")
+	if err != nil {
+		t.Fatalf("parseComputeHourBlocks failed: %v", err)
+	}
+	if len(blocks) != 2 || blocks[0]["hours"] != 4 || blocks[0]["priceUsd"] != 0.85 || blocks[1]["hours"] != 24 || blocks[1]["priceUsd"] != 4.00 {
+		t.Fatalf("unexpected parsed blocks: %#v", blocks)
+	}
 }
