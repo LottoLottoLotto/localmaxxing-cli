@@ -141,9 +141,15 @@ func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
 	if len(execArgs.positional) != 5 || execArgs.positional[3] != "nvidia-smi" || execArgs.positional[4] != "--query-gpu=name" {
 		t.Fatalf("unexpected execArgs.positional: %#v", execArgs.positional)
 	}
-	khOpts := sessionKnownHostsOptions("cs_log1")
-	if len(khOpts) != 4 {
-		t.Fatalf("unexpected sessionKnownHostsOptions: %#v", khOpts)
+	khOpts := sessionKnownHostsOptions("cs_log1", "127.0.0.1", 30001, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM2xExampleAgentPublicKeyMaterialOnly000000")
+	if len(khOpts) != 4 || khOpts[3] != "StrictHostKeyChecking=yes" {
+		t.Fatalf("expected StrictHostKeyChecking=yes with pinned key, got %#v", khOpts)
+	}
+	if _, iso, rErr := validateComputeRuntime("sysbox-runc"); rErr != nil || iso != "vm" {
+		t.Fatalf("expected sysbox-runc -> vm, got iso=%q err=%v", iso, rErr)
+	}
+	if _, _, rErr := validateComputeRuntime("evil;rm"); rErr == nil {
+		t.Fatal("expected invalid --runtime to be rejected")
 	}
 
 	// 6. Auto-generates managed Ed25519 SSH keypair when running in a fresh headless agent environment with no ~/.ssh.

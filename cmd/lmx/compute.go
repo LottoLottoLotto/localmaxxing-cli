@@ -300,7 +300,6 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 	endpoint := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID)
 	deadline := time.Now().Add(timeout)
 	idFlags := resolveSSHIdentityFlags(args)
-	khFlags := sessionKnownHostsOptions(sessionID)
 
 	for time.Now().Before(deadline) {
 		parsed, err := fetchJSON("GET", endpoint, key, nil)
@@ -308,10 +307,11 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 			raw, _ := json.Marshal(parsed)
 			var out struct {
 				Session struct {
-					Status        string `json:"status"`
-					SSHHost       string `json:"sshHost"`
-					SSHPort       int    `json:"sshPort"`
-					FailureReason string `json:"failureReason"`
+					Status           string `json:"status"`
+					SSHHost          string `json:"sshHost"`
+					SSHPort          int    `json:"sshPort"`
+					SSHHostPublicKey string `json:"sshHostPublicKey"`
+					FailureReason    string `json:"failureReason"`
 				} `json:"session"`
 			}
 			_ = json.Unmarshal(raw, &out)
@@ -321,6 +321,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 				return nil, cliError{"launch_failed", fmt.Sprintf("compute session %s %s (%s)", sessionID, out.Session.Status, reason), nil, map[string]any{"sessionId": sessionID, "status": out.Session.Status, "reason": reason}}
 			case "RUNNING":
 				if out.Session.SSHHost != "" && out.Session.SSHPort > 0 {
+					khFlags := sessionKnownHostsOptions(sessionID, out.Session.SSHHost, out.Session.SSHPort, out.Session.SSHHostPublicKey)
 					probeArgs := []string{"-p", strconv.Itoa(out.Session.SSHPort), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}
 					probeArgs = append(probeArgs, khFlags...)
 					probeArgs = append(probeArgs, idFlags...)
@@ -465,39 +466,36 @@ func handleComputeLaunch(args cliArgs) error {
 	return nil
 }
 
-func resolveComputeSSHEndpoint(args cliArgs, sessionID string) (sshHost string, sshPort int, status string, err error) {
+func resolveComputeSSHEndpoint(args cliArgs, sessionID string) (sshHost string, sshPort int, sshHostPubKey string, status string, err error) {
 	key := apiKey(args)
 	if key == "" {
-		return "", 0, "", missingAPIKey("This compute command needs your LocalMaxxing API key.")
+		return "", 0, "", "", missingAPIKey("This compute command needs your LocalMaxxing API key.")
 	}
 	parsed, err := fetchJSON("GET", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID), key, nil)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, "", "", err
 	}
 	raw, _ := json.Marshal(parsed)
 	var out struct {
 		Session struct {
-			Status  string `json:"status"`
-			SSHHost string `json:"sshHost"`
-			SSHPort int    `json:"sshPort"`
+			Status           string `json:"status"`
+			SSHHost          string `json:"sshHost"`
+			SSHPort          int    `json:"sshPort"`
+			SSHHostPublicKey string `json:"sshHostPublicKey"`
 		} `json:"session"`
 	}
 	_ = json.Unmarshal(raw, &out)
 	if out.Session.SSHHost == "" || out.Session.SSHPort == 0 {
-		return "", 0, out.Session.Status, fmt.Errorf("session %s is %s and has no SSH endpoint yet", sessionID, out.Session.Status)
+		return "", 0, "", out.Session.Status, fmt.Errorf("session %s is %s and has no SSH endpoint yet", sessionID, out.Session.Status)
 	}
-	return out.Session.SSHHost, out.Session.SSHPort, out.Session.Status, nil
+	return out.Session.SSHHost, out.Session.SSHPort, strings.TrimSpace(out.Session.SSHHostPublicKey), out.Session.Status, nil
 }
 
-func resolveSSHIdentityFlags(args cliArgs) []string {
-	priv, _, err := resolveDefaultComputeSSHKeyPair(opt(args, "ssh-key"), false)
-	if err == nil && priv != "" {
-		return []string{"-i", priv}
-	}
-	return nil
-}
+var strictHostEd25519Re = regexp.MustCompile(`^ssh-ed25519\s+([A-Za-z0-9+/=]{40,128})(\s+[A-Za-z0-9._@+-]{1,64})?$`)
 
-func sessionKnownHostsOptions(sessionID string) []string {
+// sessionKnownHostsOptions enforces zero-trust end-to-end SSH host key pinning (`StrictHostKeyChecking=yes`)
+// whenever the control plane delivered `sshHostPublicKey` over HTTPS, defeating relay or network MITM even on first connect.
+func sessionKnownHostsOptions(sessionID, sshHost string, sshPort int, sshHostPubKey string) []string {
 	base, err := os.UserCacheDir()
 	if err != nil || base == "" {
 		base = os.TempDir()
@@ -505,6 +503,18 @@ func sessionKnownHostsOptions(sessionID string) []string {
 	dir := filepath.Join(base, "localmaxxing", "compute-known-hosts")
 	_ = os.MkdirAll(dir, 0o700)
 	khFile := filepath.Join(dir, sessionID)
+
+	if m := strictHostEd25519Re.FindStringSubmatch(strings.TrimSpace(sshHostPubKey)); len(m) >= 2 && sshHost != "" && sshPort > 0 {
+		keyPart := "ssh-ed25519 " + m[1]
+		var lines strings.Builder
+		fmt.Fprintf(&lines, "[%s]:%d %s\n", sshHost, sshPort, keyPart)
+		if sshPort == 22 {
+			fmt.Fprintf(&lines, "%s %s\n", sshHost, keyPart)
+		}
+		if err := os.WriteFile(khFile, []byte(lines.String()), 0o600); err == nil {
+			return []string{"-o", "UserKnownHostsFile=" + khFile, "-o", "StrictHostKeyChecking=yes"}
+		}
+	}
 	return []string{"-o", "UserKnownHostsFile=" + khFile, "-o", "StrictHostKeyChecking=accept-new"}
 }
 
@@ -513,11 +523,11 @@ func handleComputeSSH(args cliArgs) error {
 	if sessionID == "" {
 		return cliError{"missing_argument", "Usage: lmx compute ssh <sessionId> [--ssh-key PATH]", nil, nil}
 	}
-	sshHost, sshPort, _, err := resolveComputeSSHEndpoint(args, sessionID)
+	sshHost, sshPort, hostPub, _, err := resolveComputeSSHEndpoint(args, sessionID)
 	if err != nil {
 		return err
 	}
-	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID)...)
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID, sshHost, sshPort, hostPub)...)
 	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
 	sshArgs = append(sshArgs, "root@"+sshHost)
 	cmd := exec.Command("ssh", sshArgs...)
@@ -532,12 +542,12 @@ func handleComputeExec(args cliArgs) error {
 	if sessionID == "" || len(args.positional) < 4 {
 		return cliError{"missing_argument", "Usage: lmx compute exec <sessionId> [--ssh-key PATH] -- <command...>", nil, nil}
 	}
-	sshHost, sshPort, _, err := resolveComputeSSHEndpoint(args, sessionID)
+	sshHost, sshPort, hostPub, _, err := resolveComputeSSHEndpoint(args, sessionID)
 	if err != nil {
 		return err
 	}
 	remoteCmd := "[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh; cd /workspace 2>/dev/null || true; " + strings.Join(args.positional[3:], " ")
-	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID)...)
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID, sshHost, sshPort, hostPub)...)
 	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
 	sshArgs = append(sshArgs, "root@"+sshHost, remoteCmd)
 	cmd := exec.Command("ssh", sshArgs...)
@@ -545,6 +555,14 @@ func handleComputeExec(args cliArgs) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func resolveSSHIdentityFlags(args cliArgs) []string {
+	priv, _, err := resolveDefaultComputeSSHKeyPair(opt(args, "ssh-key"), false)
+	if err == nil && priv != "" {
+		return []string{"-i", priv}
+	}
+	return nil
 }
 
 func parseComputeSCPTarget(spec string) (sessionID string, remotePath string, isRemote bool) {
@@ -574,7 +592,7 @@ func handleComputeSCP(args cliArgs) error {
 	if dstRemote {
 		sid = dstSID
 	}
-	sshHost, sshPort, _, err := resolveComputeSSHEndpoint(args, sid)
+	sshHost, sshPort, hostPub, _, err := resolveComputeSSHEndpoint(args, sid)
 	if err != nil {
 		return err
 	}
@@ -586,7 +604,7 @@ func handleComputeSCP(args cliArgs) error {
 	if dstRemote {
 		scpDst = fmt.Sprintf("root@%s:%s", sshHost, dstPath)
 	}
-	scpArgs := append([]string{"-r", "-P", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sid)...)
+	scpArgs := append([]string{"-r", "-P", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sid, sshHost, sshPort, hostPub)...)
 	scpArgs = append(scpArgs, resolveSSHIdentityFlags(args)...)
 	scpArgs = append(scpArgs, scpSrc, scpDst)
 	cmd := exec.Command("scp", scpArgs...)
@@ -1100,10 +1118,40 @@ func containerWorkspaceBytes(containerID string) int64 {
 	return n
 }
 
+// containerTotalWritableBytes sums BOTH `/workspace` volume usage AND the container's `overlay2`
+// writable rootfs upperdir (`SizeRw`) so writes to `/var/tmp` or `/root` cannot bypass the disk quota.
+func containerTotalWritableBytes(containerID string) int64 {
+	if containerID == "" {
+		return 0
+	}
+	wsBytes := containerWorkspaceBytes(containerID)
+	var rootfsBytes int64
+	if out, err := exec.Command("docker", "inspect", "--size", "--format", "{{if .SizeRw}}{{.SizeRw}}{{else}}0{{end}}", containerID).Output(); err == nil {
+		rootfsBytes, _ = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	}
+	if rootfsBytes < 0 {
+		rootfsBytes = 0
+	}
+	return wsBytes + rootfsBytes
+}
+
+func validateComputeRuntime(rt string) (normalized string, isolationTier string, err error) {
+	s := strings.TrimSpace(rt)
+	switch s {
+	case "", "runc", "nvidia":
+		return s, "docker", nil
+	case "sysbox-runc", "kata-runtime", "kata", "runsc":
+		return s, "vm", nil
+	default:
+		return "", "", fmt.Errorf("unsupported --runtime %q (allowed: runc, nvidia, sysbox-runc, kata-runtime, runsc)", rt)
+	}
+}
+
 type computeStartOpts struct {
 	MachineID       string
 	SessionID       string
 	DockerImage     string
+	Runtime         string
 	SSHPubKey       string
 	GPUs            string
 	GPUIndices      []int
@@ -1121,39 +1169,71 @@ type computeStartOpts struct {
 	DiskGb          int
 }
 
-func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[string]string, hostPorts map[int]int, err error) {
+type computeStartedPod struct {
+	ContainerID        string
+	WebURLs            map[string]string
+	HostPorts          map[int]int
+	SSHHostFingerprint string
+	SSHHostPublicKey   string
+}
+
+func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
-		return "", nil, nil, fmt.Errorf("docker not found on PATH: %w", err)
+		return nil, fmt.Errorf("docker not found on PATH: %w", err)
 	}
 	if err := ensureComputeNetwork(); err != nil {
-		return "", nil, nil, err
+		return nil, err
 	}
 	// Skip docker pull when the image is already cached locally (e.g. via --prepull) for ~2s boots.
 	if err := exec.Command("docker", "image", "inspect", o.DockerImage).Run(); err != nil {
 		freeGb := hostFreeDiskGb()
 		minNeeded := int64(max(10, o.DiskGb))
 		if freeGb > 0 && freeGb < minNeeded {
-			return "", nil, nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
+			return nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
 		}
 		if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
-			return "", nil, nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+			return nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 
 	if err := os.MkdirAll(computeWorkspaceRoot, 0o700); err != nil {
-		return "", nil, nil, fmt.Errorf("create compute state dir: %w", err)
+		return nil, fmt.Errorf("create compute state dir: %w", err)
 	}
 	// Use a Docker named volume for /workspace so `docker volume rm -f` cleanly wipes
 	// root-owned files created inside the container without requiring sudo on the host.
 	volName := "lmx-ws-" + o.SessionID
 	if out, err := exec.Command("docker", "volume", "create", volName).CombinedOutput(); err != nil {
-		return "", nil, nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	// Write authorized_keys to a host-owned file mounted read-only (ZERO shell interpolation of sshPubKey!).
 	authKeyFile := filepath.Join(computeWorkspaceRoot, o.SessionID+".authorized_keys")
 	if err := os.WriteFile(authKeyFile, []byte(strings.TrimSpace(o.SSHPubKey)+"\n"), 0o600); err != nil {
 		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
-		return "", nil, nil, fmt.Errorf("write authorized_keys: %w", err)
+		return nil, fmt.Errorf("write authorized_keys: %w", err)
+	}
+
+	// Pre-generate dedicated Ed25519 SSH host key on the host BEFORE `docker run` so `sshHostPublicKey`
+	// and `sshHostFingerprint` are immediately pinned on the control plane at t=0ms (defeating relay MITM).
+	hostKeyFile := filepath.Join(computeWorkspaceRoot, o.SessionID+".host_ed25519")
+	_ = os.Remove(hostKeyFile)
+	_ = os.Remove(hostKeyFile + ".pub")
+	if out, genErr := exec.Command("ssh-keygen", "-t", "ed25519", "-q", "-N", "", "-C", "lmx-pod", "-f", hostKeyFile).CombinedOutput(); genErr != nil {
+		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		_ = os.Remove(authKeyFile)
+		return nil, fmt.Errorf("generate pod ssh host key: %v (%s)", genErr, strings.TrimSpace(string(out)))
+	}
+	var hostPubKey, hostFP string
+	if pubBytes, rErr := os.ReadFile(hostKeyFile + ".pub"); rErr == nil {
+		fields := strings.Fields(strings.TrimSpace(string(pubBytes)))
+		if len(fields) >= 2 && fields[0] == "ssh-ed25519" {
+			hostPubKey = fields[0] + " " + fields[1]
+		}
+	}
+	if fpOut, fpErr := exec.Command("ssh-keygen", "-lf", hostKeyFile+".pub").Output(); fpErr == nil {
+		fields := strings.Fields(strings.TrimSpace(string(fpOut)))
+		if len(fields) >= 2 && strings.HasPrefix(fields[1], "SHA256:") {
+			hostFP = fields[1]
+		}
 	}
 
 	// Auto-generate a per-session Jupyter token when port 8888 is exposed.
@@ -1176,7 +1256,9 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		if err := os.WriteFile(onStartFile, []byte("#!/bin/sh\n"+o.OnStartScript+"\n"), 0o700); err != nil {
 			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 			_ = os.Remove(authKeyFile)
-			return "", nil, nil, fmt.Errorf("write onstart script: %w", err)
+			_ = os.Remove(hostKeyFile)
+			_ = os.Remove(hostKeyFile + ".pub")
+			return nil, fmt.Errorf("write onstart script: %w", err)
 		}
 		onStartCmd = "nohup sh /etc/lmx_onstart.sh >/var/log/lmx-onstart.log 2>&1 & "
 	}
@@ -1201,12 +1283,12 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"grep -q 'cd /workspace' /root/.bashrc 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.bashrc && " +
 		"grep -q 'cd /workspace' /root/.profile 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.profile && " +
 		"(command -v sshd >/dev/null 2>&1 || (echo '[lmx] installing openssh-server...' >&2 && apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
-		"ssh-keygen -A >/dev/null 2>&1 && " +
+		"install -m 600 /etc/ssh/lmx_host_ed25519_key_src /etc/ssh/lmx_host_ed25519_key && " +
 		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
 		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
 		jupyterCmd +
 		onStartCmd +
-		"exec /usr/sbin/sshd -D -e $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
+		"exec /usr/sbin/sshd -D -e -h /etc/ssh/lmx_host_ed25519_key $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
 	bindPrefix := ""
 	if o.BindLocalOnly {
@@ -1217,9 +1299,11 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	if err != nil {
 		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 		_ = os.Remove(authKeyFile)
-		return "", nil, nil, err
+		_ = os.Remove(hostKeyFile)
+		_ = os.Remove(hostKeyFile + ".pub")
+		return nil, err
 	}
-	hostPorts = map[int]int{22: localSSHPort}
+	hostPorts := map[int]int{22: localSSHPort}
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
@@ -1247,9 +1331,13 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"--shm-size", fmt.Sprintf("%dg", max(1, o.ShmGb)),
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
 		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
+		"-v", hostKeyFile + ":/etc/ssh/lmx_host_ed25519_key_src:ro",
 		"-v", volName + ":/workspace:rw",
 		"-w", "/workspace",
 		"-p", fmt.Sprintf("%s%d:22", bindPrefix, localSSHPort),
+	}
+	if o.Runtime != "" {
+		dockerArgs = append(dockerArgs, "--runtime", o.Runtime)
 	}
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
@@ -1257,7 +1345,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	for k, v := range o.EnvVars {
 		dockerArgs = append(dockerArgs, "-e", k+"="+v)
 	}
-	webURLs = map[string]string{}
+	webURLs := map[string]string{}
 	for _, p := range o.ExposedPorts {
 		if p == 22 || p < 1024 || p > 60000 {
 			continue
@@ -1308,9 +1396,17 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	if err := cmd.Run(); err != nil {
 		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 		_ = os.Remove(authKeyFile)
-		return "", nil, nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
+		_ = os.Remove(hostKeyFile)
+		_ = os.Remove(hostKeyFile + ".pub")
+		return nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(stdout.String()), webURLs, hostPorts, nil
+	return &computeStartedPod{
+		ContainerID:        strings.TrimSpace(stdout.String()),
+		WebURLs:            webURLs,
+		HostPorts:          hostPorts,
+		SSHHostFingerprint: hostFP,
+		SSHHostPublicKey:   hostPubKey,
+	}, nil
 }
 
 func computeMachineStatePath() string {
@@ -1467,6 +1563,8 @@ func stopComputeContainer(containerID, sessionID string) {
 		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".onstart.sh"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519.pub"))
 	}
 }
 
@@ -1483,6 +1581,10 @@ func handleComputeHost(args cliArgs) error {
 			nil,
 			nil,
 		}
+	}
+	containerRuntime, isolationTier, rtErr := validateComputeRuntime(opt(args, "runtime"))
+	if rtErr != nil {
+		return cliError{"invalid_argument", rtErr.Error(), nil, nil}
 	}
 	templatesOnly := hasFlag(args, "templates-only")
 	specs := detectLocalComputeSpecs()
@@ -1538,7 +1640,7 @@ func handleComputeHost(args cliArgs) error {
 			"ramGb":           allocRAM,
 			"diskGb":          specs.DiskGb,
 			"pricePerHourUsd": price,
-			"isolationTier":   "docker",
+			"isolationTier":   isolationTier,
 		}
 		if region != "" {
 			payload["region"] = region
@@ -1660,9 +1762,9 @@ func handleComputeHost(args cliArgs) error {
 				continue
 			}
 			if pod.diskLimitBytes > 0 {
-				used := containerWorkspaceBytes(pod.containerID)
+				used := containerTotalWritableBytes(pod.containerID)
 				if used > pod.diskLimitBytes {
-					fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, pod.diskLimitBytes, sid)
+					fmt.Printf("[disk quota exceeded] %d > %d bytes (rootfs + /workspace); stopping session %s\n", used, pod.diskLimitBytes, sid)
 					teardownPod(sid, pod.containerID)
 					_, _ = sendHeartbeat(map[string]any{
 						"sessionUpdate": map[string]any{
@@ -1797,10 +1899,11 @@ func handleComputeHost(args cliArgs) error {
 					}
 					slot := allocSlot()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
-					cid, webURLs, hostPorts, startErr := startComputeContainer(computeStartOpts{
+					started, startErr := startComputeContainer(computeStartOpts{
 						MachineID:       machineID,
 						SessionID:       sid,
 						DockerImage:     img,
+						Runtime:         containerRuntime,
 						SSHPubKey:       pub,
 						GPUs:            gpus,
 						GPUIndices:      gpuIndices,
@@ -1829,6 +1932,9 @@ func handleComputeHost(args cliArgs) error {
 						})
 						continue
 					}
+					cid := started.ContainerID
+					webURLs := started.WebURLs
+					hostPorts := started.HostPorts
 					localSSHPort := hostPorts[22]
 					hostAddr := firstNonEmpty(directHost, "127.0.0.1")
 					pubSSHPort := localSSHPort
@@ -1883,9 +1989,10 @@ func handleComputeHost(args cliArgs) error {
 						}
 						fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
 					}
-					hostFP := readContainerSSHFingerprint(cid)
+					hostFP := firstNonEmpty(started.SSHHostFingerprint, readContainerSSHFingerprint(cid))
+					hostPub := started.SSHHostPublicKey
 					if hostFP != "" {
-						fmt.Printf("[ssh] host key fingerprint: %s\n", hostFP)
+						fmt.Printf("[ssh] pinned host key fingerprint: %s\n", hostFP)
 					}
 					activePods[sid] = &activeComputePod{
 						sessionID:      sid,
@@ -1906,6 +2013,9 @@ func handleComputeHost(args cliArgs) error {
 					}
 					if hostFP != "" {
 						update["sshHostFingerprint"] = hostFP
+					}
+					if hostPub != "" {
+						update["sshHostPublicKey"] = hostPub
 					}
 					if len(webURLs) > 0 {
 						update["webUrls"] = webURLs

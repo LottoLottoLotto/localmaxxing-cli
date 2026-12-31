@@ -29,10 +29,12 @@ import (
 )
 
 const (
-	DefaultPortMin    = 30000
-	DefaultPortMax    = 31000
-	MaxPortsPerTunnel = 8
-	MaxActiveTunnels  = 1024
+	DefaultPortMin         = 30000
+	DefaultPortMax         = 31000
+	MaxPortsPerTunnel      = 8
+	MaxActiveTunnels       = 1024
+	DefaultMaxTunnelsPerIP = 16
+	DefaultReauthInterval  = 2 * time.Minute
 )
 
 // HandshakeResponse is sent by the relay as a single JSON WebSocket text frame
@@ -50,36 +52,41 @@ type AuthorizeFunc func(ctx context.Context, bearerToken, machineID, sessionID s
 
 // ServerConfig configures the Compute NAT reverse-tunnel relay server.
 type ServerConfig struct {
-	PublicHost   string
-	ProxyDomain  string // optional wildcard HTTPS proxy base domain (e.g. "proxy.localmaxxing.com")
-	BindHost     string // defaults to "0.0.0.0"
-	PortMin      int
-	PortMax      int
-	MaxTunnels   int
-	SiteURL      string // used by default authorizer if Authorize is nil
-	TunnelSecret string // optional static shared secret (for self-hosted / dev)
-	Authorize    AuthorizeFunc
-	Logger       *slog.Logger
+	PublicHost      string
+	ProxyDomain     string // optional wildcard HTTPS proxy base domain (e.g. "proxy.localmaxxing.com")
+	BindHost        string // defaults to "0.0.0.0"
+	PortMin         int
+	PortMax         int
+	MaxTunnels      int
+	MaxTunnelsPerIP int           // max concurrent tunnels per client IP / IPv6 /64 (defaults to 16)
+	ReauthInterval  time.Duration // periodic control-plane session liveness check (defaults to 2m)
+	SiteURL         string        // used by default authorizer if Authorize is nil
+	TunnelSecret    string        // optional static shared secret (for self-hosted / dev)
+	Authorize       AuthorizeFunc
+	Logger          *slog.Logger
 }
 
 // Server accepts outbound host WebSockets on /compute/tunnel and exposes public
 // TCP listeners (and optional wildcard HTTPS subdomain reverse-proxying) that
 // forward renter connections to the host over yamux.
 type Server struct {
-	publicHost  string
-	proxyDomain string
-	bindHost    string
-	portMin     int
-	portMax     int
-	maxTunnels  int
-	authorize   AuthorizeFunc
-	logger      *slog.Logger
+	publicHost     string
+	proxyDomain    string
+	bindHost       string
+	portMin        int
+	portMax        int
+	maxTunnels     int
+	maxPerIP       int
+	reauthInterval time.Duration
+	authorize      AuthorizeFunc
+	logger         *slog.Logger
 
 	mu         sync.Mutex
 	usedPort   map[int]bool
 	tunnels    map[*activeTunnel]struct{}
 	bySession  map[string]*activeTunnel
 	byProxyKey map[string]*activeTunnel
+	perIP      map[string]int
 	closed     bool
 }
 
@@ -87,6 +94,7 @@ type activeTunnel struct {
 	sessionID    string
 	machineID    string
 	proxyToken   string
+	ipBucket     string
 	allowedPorts map[int]bool
 	ports        []int
 	listeners    []net.Listener
@@ -115,6 +123,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if maxT <= 0 {
 		maxT = MaxActiveTunnels
 	}
+	maxIP := cfg.MaxTunnelsPerIP
+	if maxIP <= 0 {
+		maxIP = DefaultMaxTunnelsPerIP
+	}
+	reauthInt := cfg.ReauthInterval
+	if reauthInt <= 0 {
+		reauthInt = DefaultReauthInterval
+	}
 	bind := strings.TrimSpace(cfg.BindHost)
 	if bind == "" {
 		bind = "0.0.0.0"
@@ -128,18 +144,21 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		authFn = defaultAuthorizer(strings.TrimRight(cfg.SiteURL, "/"), strings.TrimSpace(cfg.TunnelSecret))
 	}
 	return &Server{
-		publicHost:  pub,
-		proxyDomain: strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.ProxyDomain), ".")),
-		bindHost:    bind,
-		portMin:     pMin,
-		portMax:     pMax,
-		maxTunnels:  maxT,
-		authorize:   authFn,
-		logger:      logger,
-		usedPort:    make(map[int]bool),
-		tunnels:     make(map[*activeTunnel]struct{}),
-		bySession:   make(map[string]*activeTunnel),
-		byProxyKey:  make(map[string]*activeTunnel),
+		publicHost:     pub,
+		proxyDomain:    strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.ProxyDomain), ".")),
+		bindHost:       bind,
+		portMin:        pMin,
+		portMax:        pMax,
+		maxTunnels:     maxT,
+		maxPerIP:       maxIP,
+		reauthInterval: reauthInt,
+		authorize:      authFn,
+		logger:         logger,
+		usedPort:       make(map[int]bool),
+		tunnels:        make(map[*activeTunnel]struct{}),
+		bySession:      make(map[string]*activeTunnel),
+		byProxyKey:     make(map[string]*activeTunnel),
+		perIP:          make(map[string]int),
 	}, nil
 }
 
@@ -206,6 +225,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ipBucket := clientIPBucket(r.RemoteAddr)
+	s.mu.Lock()
+	overIPLimit := ipBucket != "" && s.perIP[ipBucket] >= s.maxPerIP
+	s.mu.Unlock()
+	if overIPLimit {
+		http.Error(w, "too many active compute tunnels from this IP", http.StatusTooManyRequests)
+		return
+	}
+
 	if err := s.authorize(r.Context(), token, machineID, sessionID); err != nil {
 		s.logger.Warn("compute tunnel auth rejected", "machineId", machineID, "sessionId", sessionID, "error", err.Error())
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -268,6 +296,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sessionID:    sessionID,
 		machineID:    machineID,
 		proxyToken:   proxyToken,
+		ipBucket:     ipBucket,
 		allowedPorts: allowedSet,
 		ports:        allocSlice,
 		listeners:    listeners,
@@ -282,6 +311,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.logger.Info("compute tunnel opened", "machineId", machineID, "sessionId", sessionID, "ports", allocated)
+
+	// Periodically re-verify with the control plane that the session is still active and the host key/machine is not suspended.
+	go s.reauthLoop(tunnelCtx, at, token)
 
 	var wg sync.WaitGroup
 	for i, cPort := range ports {
@@ -306,10 +338,53 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("compute tunnel closed", "machineId", machineID, "sessionId", sessionID)
 }
 
+func (s *Server) reauthLoop(ctx context.Context, at *activeTunnel, token string) {
+	if s.reauthInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(s.reauthInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := s.authorize(checkCtx, token, at.machineID, at.sessionID)
+			cancel()
+			if err != nil {
+				s.logger.Info("evicting compute tunnel after re-auth rejection", "machineId", at.machineID, "sessionId", at.sessionID, "reason", err.Error())
+				s.cleanupTunnel(at)
+				return
+			}
+		}
+	}
+}
+
+func clientIPBucket(remoteAddr string) string {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	// Group IPv6 addresses by /64 subnet to match internal/relay anti-DoS bucketing.
+	masked := ip.Mask(net.CIDRMask(64, 128))
+	return masked.String() + "/64"
+}
+
 func (s *Server) registerTunnel(at *activeTunnel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || len(s.tunnels) >= s.maxTunnels {
+		return false
+	}
+	if at.ipBucket != "" && s.perIP[at.ipBucket] >= s.maxPerIP {
 		return false
 	}
 	if at.sessionID != "" {
@@ -324,6 +399,9 @@ func (s *Server) registerTunnel(at *activeTunnel) bool {
 		}
 	}
 	s.tunnels[at] = struct{}{}
+	if at.ipBucket != "" {
+		s.perIP[at.ipBucket]++
+	}
 	return true
 }
 
@@ -390,7 +468,16 @@ func (s *Server) cleanupTunnel(at *activeTunnel) {
 	}
 	_ = at.ymux.Close()
 	s.mu.Lock()
-	delete(s.tunnels, at)
+	if _, existed := s.tunnels[at]; existed {
+		delete(s.tunnels, at)
+		if at.ipBucket != "" {
+			if s.perIP[at.ipBucket] <= 1 {
+				delete(s.perIP, at.ipBucket)
+			} else {
+				s.perIP[at.ipBucket]--
+			}
+		}
+	}
 	if at.sessionID != "" {
 		sid := strings.ToLower(at.sessionID)
 		if s.bySession[sid] == at {
@@ -478,7 +565,10 @@ func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return stream, nil
 		},
-		DisableCompression: true,
+		DisableCompression:    true,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxConnsPerHost:       64,
 	}
 	rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, _ error) {
 		http.Error(rw, "upstream compute pod unreachable", http.StatusBadGateway)
@@ -509,6 +599,10 @@ func (s *Server) ActiveCount() int {
 
 func proxyIntoYamux(ymux *yamux.Session, containerPort int, renterConn net.Conn) {
 	defer renterConn.Close()
+	if tc, ok := renterConn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 	stream, err := ymux.Open()
 	if err != nil {
 		return

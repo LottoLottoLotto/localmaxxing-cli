@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -255,5 +256,82 @@ func TestComputeTunnelAuthEndpointAndProxyTokenProtection(t *testing.T) {
 	_ = tokResp.Body.Close()
 	if tokResp.StatusCode != http.StatusOK || string(body) != "comfyui-ok" {
 		t.Fatalf("expected 200 comfyui-ok, got %d %q", tokResp.StatusCode, string(body))
+	}
+}
+
+func TestComputeTunnelPerIPLimitAndStoppedSessionEviction(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+
+	var mu sync.Mutex
+	sessionActive := true
+	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		active := sessionActive
+		mu.Unlock()
+		if !active {
+			http.Error(w, "session stopped", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer controlPlane.Close()
+
+	srv, err := NewServer(ServerConfig{
+		PublicHost:      "127.0.0.1",
+		BindHost:        "127.0.0.1",
+		PortMin:         39160,
+		PortMax:         39170,
+		MaxTunnelsPerIP: 1,
+		ReauthInterval:  40 * time.Millisecond,
+		SiteURL:         controlPlane.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	relayHTTP := httptest.NewServer(srv)
+	defer relayHTTP.Close()
+	wsURL := "ws" + strings.TrimPrefix(relayHTTP.URL, "http")
+
+	c1, err := Dial(context.Background(), DialOptions{
+		RelayURL:     wsURL,
+		BearerToken:  "bhk_owner",
+		MachineID:    "cm_1",
+		SessionID:    "cs_1",
+		LocalTargets: map[int]string{22: echoLn.Addr().String()},
+	})
+	if err != nil {
+		t.Fatalf("first tunnel dial failed: %v", err)
+	}
+	defer c1.Close()
+
+	// Second concurrent tunnel from same IP exceeds MaxTunnelsPerIP=1 (HTTP 429).
+	if _, err := Dial(context.Background(), DialOptions{
+		RelayURL:     wsURL,
+		BearerToken:  "bhk_owner",
+		MachineID:    "cm_1",
+		SessionID:    "cs_2",
+		LocalTargets: map[int]string{22: echoLn.Addr().String()},
+	}); err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected HTTP 429 per-IP limit error, got: %v", err)
+	}
+
+	// Simulate session stopping on control plane -> reauthLoop automatically evicts tunnel & frees port!
+	mu.Lock()
+	sessionActive = false
+	mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srv.ActiveCount() > 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srv.ActiveCount() != 0 {
+		t.Fatalf("expected active tunnel to be evicted after session stop, still have %d", srv.ActiveCount())
 	}
 }
