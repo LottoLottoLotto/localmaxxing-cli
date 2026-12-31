@@ -167,4 +167,35 @@ func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
 	if len(idFlags) != 2 || idFlags[0] != "-i" || idFlags[1] != priv {
 		t.Fatalf("expected resolveSSHIdentityFlags to pick %q, got %#v", priv, idFlags)
 	}
+
+	// 7. Systemd unit generator pins root boot firewall ExecStartPre=+ and non-root host daemon user.
+	unit, envFile := buildComputeSystemdUnit(computeServiceUnitConfig{
+		BinaryPath: "/usr/local/bin/lmx",
+		HostUser:   "lotto",
+		UserHome:   "/home/lotto",
+		APIURL:     "https://www.localmaxxing.com",
+		APIKey:     "bhk_secret",
+		HostFlags:  []string{"--title", "RTX PRO 6000 Box", "--price", "1.35", "--max-temp", "86"},
+	})
+	if unit == "" || !filepath.IsAbs("/usr/local/bin/lmx") || envFile == "" {
+		t.Fatal("empty systemd unit output")
+	}
+	for _, want := range []string{"User=lotto", "ExecStartPre=+/usr/local/bin/lmx compute setup-firewall", `"RTX PRO 6000 Box"`, "--max-temp 86", "KillSignal=SIGINT"} {
+		if !containsStr(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+}
+
+func containsStr(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && (haystack == needle || indexStr(haystack, needle) >= 0))
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

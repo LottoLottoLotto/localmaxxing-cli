@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -45,6 +46,22 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeStop(args)
 	case "host":
 		return handleComputeHost(args)
+	case "stats":
+		return handleComputeHostStats(args)
+	case "update", "edit":
+		return handleComputeUpdateMachine(args)
+	case "drain":
+		return handleComputeSetDrain(args, true)
+	case "undrain", "resume":
+		return handleComputeSetDrain(args, false)
+	case "rm", "delete", "remove":
+		return handleComputeDeleteMachine(args)
+	case "install-service":
+		return handleComputeInstallService(args)
+	case "uninstall-service":
+		return handleComputeUninstallService(args)
+	case "service-status":
+		return handleComputeServiceStatus(args)
 	case "setup-firewall":
 		return handleComputeSetupFirewall(args)
 	case "verify":
@@ -53,7 +70,7 @@ func handleCompute(sub string, args cliArgs) error {
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, status, sessions, ssh, exec, scp, logs, stop, host, verify, or setup-firewall."},
+		[]string{"Use lmx compute ls, launch, status, sessions, ssh, exec, scp, logs, stop, host, stats, update, drain, undrain, rm, install-service, uninstall-service, service-status, verify, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -100,6 +117,8 @@ func handleComputeList(args cliArgs) error {
 			RAMGb           int     `json:"ramGb"`
 			DiskGb          int     `json:"diskGb"`
 			PricePerHourUSD float64 `json:"pricePerHourUsd"`
+			Draining        bool    `json:"draining"`
+			AvailableGPUs   int     `json:"availableGpus"`
 			Status          string  `json:"status"`
 			Live            bool    `json:"live"`
 		} `json:"machines"`
@@ -114,7 +133,9 @@ func handleComputeList(args cliArgs) error {
 	fmt.Printf("%-26s %-10s %-26s %-10s %-14s %s\n", "ID", "STATUS", "GPU", "VRAM", "SPECS", "PRICE")
 	for _, m := range resp.Machines {
 		st := m.Status
-		if m.Live && m.Status == "ONLINE" {
+		if m.Live && m.Draining {
+			st = "DRAINING"
+		} else if m.Live && m.Status == "ONLINE" {
 			st = "ONLINE"
 		}
 		price := "Free"
@@ -966,6 +987,469 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	}
 }
 
+// collectLocalGPUTelemetry queries live per-GPU temperature (°C), power (W), utilization (%), and memory (MiB)
+// via nvidia-smi for the host's private dashboard and `--max-temp` thermal safety auto-drain watchdog.
+func collectLocalGPUTelemetry() (items []map[string]any, maxTempC float64) {
+	out, err := exec.Command(
+		"nvidia-smi",
+		"--query-gpu=index,temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total,fan.speed",
+		"--format=csv,noheader,nounits",
+	).Output()
+	if err != nil || len(out) == 0 {
+		return nil, 0
+	}
+	parseOptFloat := func(s string) (float64, bool) {
+		t := strings.TrimSpace(s)
+		if t == "" || strings.Contains(strings.ToUpper(t), "N/A") {
+			return 0, false
+		}
+		v, err := strconv.ParseFloat(t, 64)
+		return v, err == nil && v >= 0
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, ",")
+		if len(parts) < 6 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil || idx < 0 {
+			continue
+		}
+		entry := map[string]any{"index": idx}
+		if temp, ok := parseOptFloat(parts[1]); ok {
+			entry["tempC"] = temp
+			if temp > maxTempC {
+				maxTempC = temp
+			}
+		}
+		if watts, ok := parseOptFloat(parts[2]); ok {
+			entry["powerWatts"] = watts
+		}
+		if util, ok := parseOptFloat(parts[3]); ok {
+			entry["utilPct"] = util
+		}
+		if memUsed, ok := parseOptFloat(parts[4]); ok {
+			entry["memUsedMb"] = int(memUsed)
+		}
+		if memTotal, ok := parseOptFloat(parts[5]); ok {
+			entry["memTotalMb"] = int(memTotal)
+		}
+		if len(parts) >= 7 {
+			if fan, ok := parseOptFloat(parts[6]); ok {
+				entry["fanPct"] = fan
+			}
+		}
+		items = append(items, entry)
+	}
+	return items, maxTempC
+}
+
+func resolveHostTargetMachineID(args cliArgs, posIdx int) (string, error) {
+	mid := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, posIdx))
+	if mid == "" {
+		mid = loadSavedComputeMachineID(apiURL(args))
+	}
+	if mid == "" {
+		return "", cliError{"missing_argument", "Specify a <machineId> (or run from a host directory with a saved compute machine).", []string{"Run `lmx compute stats` to list your machine IDs."}, nil}
+	}
+	return mid, nil
+}
+
+func handleComputeHostStats(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute stats needs your LocalMaxxing API key (full or rent_host).")
+	}
+	parsed, err := fetchJSON("GET", apiURL(args)+"/api/compute/host-stats", key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var out struct {
+		Machines []struct {
+			ID              string           `json:"id"`
+			Title           string           `json:"title"`
+			GPUModel        string           `json:"gpuModel"`
+			GPUCount        int              `json:"gpuCount"`
+			AllocatedGPUs   int              `json:"allocatedGpus"`
+			AvailableGPUs   int              `json:"availableGpus"`
+			Draining        bool             `json:"draining"`
+			Status          string           `json:"status"`
+			Live            bool             `json:"live"`
+			Verified        bool             `json:"verified"`
+			UptimePct       float64          `json:"uptimePct"`
+			PricePerHourUSD float64          `json:"pricePerHourUsd"`
+			GPUTelemetry    []map[string]any `json:"gpuTelemetry"`
+		} `json:"machines"`
+		Periods struct {
+			Last24Hours struct {
+				SessionsCount int     `json:"sessionsCount"`
+				GPUHours      float64 `json:"gpuHours"`
+				NetEarnedUSD  float64 `json:"netEarnedUsd"`
+			} `json:"last24Hours"`
+			Last30Days struct {
+				SessionsCount int     `json:"sessionsCount"`
+				GPUHours      float64 `json:"gpuHours"`
+				NetEarnedUSD  float64 `json:"netEarnedUsd"`
+			} `json:"last30Days"`
+			AllTime struct {
+				SessionsCount int     `json:"sessionsCount"`
+				GPUHours      float64 `json:"gpuHours"`
+				NetEarnedUSD  float64 `json:"netEarnedUsd"`
+			} `json:"allTime"`
+		} `json:"periods"`
+		FeeTier struct {
+			CurrentFeePct       float64 `json:"currentFeePct"`
+			HostKeepsPct        float64 `json:"hostKeepsPct"`
+			ZeroFeeRemainingUSD float64 `json:"zeroFeeRemainingUsd"`
+		} `json:"feeTier"`
+		PayoutBalance struct {
+			PayableNowUSD float64 `json:"payableNowUsd"`
+			HeldUSD       float64 `json:"heldUsd"`
+			PaidOutUSD    float64 `json:"paidOutUsd"`
+		} `json:"payoutBalance"`
+	}
+	_ = json.Unmarshal(raw, &out)
+
+	fmt.Printf("LocalMaxxing Compute Host Summary\n")
+	fmt.Printf("  Fee Tier:  %.1f%% fee (you keep %.1f%% · $%.2f left in 0%% promo tier)\n",
+		out.FeeTier.CurrentFeePct, out.FeeTier.HostKeepsPct, out.FeeTier.ZeroFeeRemainingUSD)
+	fmt.Printf("  Revenue:   24h $%.2f (%.2f GPU-hrs) · 30d $%.2f (%.2f GPU-hrs) · All-time $%.2f (%.2f GPU-hrs)\n",
+		out.Periods.Last24Hours.NetEarnedUSD, out.Periods.Last24Hours.GPUHours,
+		out.Periods.Last30Days.NetEarnedUSD, out.Periods.Last30Days.GPUHours,
+		out.Periods.AllTime.NetEarnedUSD, out.Periods.AllTime.GPUHours)
+	fmt.Printf("  Payouts:   $%.2f payable now · $%.2f held · $%.2f paid out\n\n",
+		out.PayoutBalance.PayableNowUSD, out.PayoutBalance.HeldUSD, out.PayoutBalance.PaidOutUSD)
+
+	if len(out.Machines) == 0 {
+		fmt.Println("No compute machines registered under this account.")
+		return nil
+	}
+	for _, m := range out.Machines {
+		st := m.Status
+		if m.Live && m.Draining {
+			st = "DRAINING"
+		} else if !m.Live {
+			st = "OFFLINE"
+		}
+		vBadge := ""
+		if m.Verified {
+			vBadge = " [Verified]"
+		}
+		fmt.Printf("%s  %-10s  %s (%dx %s)  %d/%d GPUs busy  $%.2f/hr  %.1f%% uptime%s\n",
+			m.ID, st, m.Title, m.GPUCount, m.GPUModel, m.AllocatedGPUs, m.GPUCount, m.PricePerHourUSD, m.UptimePct, vBadge)
+		for _, g := range m.GPUTelemetry {
+			idx, _ := g["index"].(float64)
+			temp, hasT := g["tempC"].(float64)
+			watts, hasW := g["powerWatts"].(float64)
+			memU, hasMU := g["memUsedMb"].(float64)
+			memT, hasMT := g["memTotalMb"].(float64)
+			var parts []string
+			if hasT {
+				parts = append(parts, fmt.Sprintf("%.0f°C", temp))
+			}
+			if hasW {
+				parts = append(parts, fmt.Sprintf("%.0fW", watts))
+			}
+			if hasMU && hasMT {
+				parts = append(parts, fmt.Sprintf("%.1f/%.0f GiB", memU/1024, memT/1024))
+			}
+			if len(parts) > 0 {
+				fmt.Printf("    GPU %.0f: %s\n", idx, strings.Join(parts, " · "))
+			}
+		}
+	}
+	return nil
+}
+
+func handleComputeSetDrain(args cliArgs, draining bool) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute drain needs your LocalMaxxing API key.")
+	}
+	mid, err := resolveHostTargetMachineID(args, 2)
+	if err != nil {
+		return err
+	}
+	parsed, err := fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, map[string]any{
+		"draining": draining,
+	})
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	if draining {
+		fmt.Printf("Machine %s is now DRAINING (active pods continue undisturbed; new bookings paused).\n", mid)
+	} else {
+		fmt.Printf("Machine %s resumed accepting new Compute bookings.\n", mid)
+	}
+	return nil
+}
+
+func handleComputeUpdateMachine(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute update needs your LocalMaxxing API key.")
+	}
+	mid, err := resolveHostTargetMachineID(args, 2)
+	if err != nil {
+		return err
+	}
+	patch := map[string]any{}
+	if t := opt(args, "title"); t != "" {
+		patch["title"] = t
+	}
+	if d := opt(args, "description"); d != "" {
+		patch["description"] = d
+	}
+	if r := opt(args, "region"); r != "" {
+		patch["region"] = r
+	}
+	if p := opt(args, "price"); p != "" {
+		v, pErr := strconv.ParseFloat(p, 64)
+		if pErr != nil || v < 0 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --price %q", p), nil, nil}
+		}
+		patch["pricePerHourUsd"] = v
+	}
+	if mh := opt(args, "max-hours"); mh != "" {
+		n, mErr := strconv.Atoi(mh)
+		if mErr != nil || n < 1 || n > 720 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --max-hours %q (must be 1-720)", mh), nil, nil}
+		}
+		patch["maxDurationHours"] = n
+	}
+	if b := opt(args, "blocks"); b != "" {
+		if strings.EqualFold(strings.TrimSpace(b), "none") || strings.EqualFold(strings.TrimSpace(b), "clear") {
+			patch["hourBlocks"] = []map[string]any{}
+		} else {
+			blocks, bErr := parseComputeHourBlocks(b)
+			if bErr != nil {
+				return cliError{"invalid_argument", bErr.Error(), nil, nil}
+			}
+			patch["hourBlocks"] = blocks
+		}
+	}
+	if hasFlag(args, "whole-machine") {
+		patch["allowPartialGpu"] = false
+	} else if hasFlag(args, "allow-partial-gpu") {
+		patch["allowPartialGpu"] = true
+	}
+	if hasFlag(args, "drain") {
+		patch["draining"] = true
+	} else if hasFlag(args, "undrain") {
+		patch["draining"] = false
+	}
+	if len(patch) == 0 {
+		return cliError{"missing_argument", "Provide at least one field to update (--price, --blocks, --title, --max-hours, --region, --drain, --undrain, --whole-machine, --allow-partial-gpu).", nil, nil}
+	}
+	parsed, err := fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, patch)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	fmt.Printf("Updated compute machine %s (active containers unaffected).\n", mid)
+	return nil
+}
+
+func handleComputeDeleteMachine(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute rm needs your LocalMaxxing API key.")
+	}
+	mid := firstNonEmpty(opt(args, "machine"), opt(args, "machine-id"), positional(args, 2))
+	if mid == "" {
+		return cliError{"missing_argument", "Usage: lmx compute rm <machineId>", nil, nil}
+	}
+	parsed, err := fetchJSON("DELETE", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	fmt.Printf("Removed compute machine %s.\n", mid)
+	return nil
+}
+
+const (
+	computeSystemdServicePath = "/etc/systemd/system/lmx-compute-host.service"
+	computeSystemdEnvPath     = "/etc/localmaxxing/compute-host.env"
+)
+
+type computeServiceUnitConfig struct {
+	BinaryPath string
+	HostUser   string
+	UserHome   string
+	APIURL     string
+	APIKey     string
+	HostFlags  []string
+}
+
+func buildComputeSystemdUnit(c computeServiceUnitConfig) (unitContent string, envContent string) {
+	execCmd := c.BinaryPath + " compute host"
+	for _, f := range c.HostFlags {
+		if strings.ContainsAny(f, " \t\"'") {
+			execCmd += " " + strconv.Quote(f)
+		} else {
+			execCmd += " " + f
+		}
+	}
+	unit := fmt.Sprintf(`[Unit]
+Description=LocalMaxxing Compute Host Daemon
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User=%s
+WorkingDirectory=%s
+EnvironmentFile=%s
+ExecStartPre=+%s compute setup-firewall
+ExecStart=%s
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+`, c.HostUser, c.UserHome, computeSystemdEnvPath, c.BinaryPath, execCmd)
+
+	env := fmt.Sprintf("LMX_API_URL=%s\nLMX_API_KEY=%s\n", c.APIURL, c.APIKey)
+	return unit, env
+}
+
+func handleComputeInstallService(args cliArgs) error {
+	targetUser := firstNonEmpty(opt(args, "service-user"), os.Getenv("SUDO_USER"))
+	if targetUser == "" {
+		if u, err := user.Current(); err == nil {
+			targetUser = u.Username
+		} else {
+			targetUser = "root"
+		}
+	}
+	uInfo, err := user.Lookup(targetUser)
+	if err != nil {
+		return fmt.Errorf("lookup user %q: %w", targetUser, err)
+	}
+
+	key := apiKey(args)
+	if key == "" && uInfo.HomeDir != "" {
+		// When invoked via `sudo lmx compute install-service`, load the invoking user's saved `lmx login` config.
+		if data, rErr := os.ReadFile(filepath.Join(uInfo.HomeDir, ".config", "localmaxxing", "config.json")); rErr == nil {
+			var cfg map[string]any
+			if json.Unmarshal(data, &cfg) == nil {
+				if k, ok := cfg["apiKey"].(string); ok {
+					key = strings.TrimSpace(k)
+				}
+			}
+		}
+	}
+	if key == "" {
+		return missingAPIKey("lmx compute install-service needs an API key (run `lmx auth login --scope rent_host` first or pass --api-key).")
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate lmx executable: %w", err)
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+		exePath = resolved
+	}
+
+	var hostFlags []string
+	for _, kv := range []string{"machine-id", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "runtime", "max-temp", "prepull-images"} {
+		if v := opt(args, kv); v != "" {
+			hostFlags = append(hostFlags, "--"+kv, v)
+		}
+	}
+	for _, fl := range []string{"prepull", "templates-only", "whole-machine"} {
+		if hasFlag(args, fl) {
+			hostFlags = append(hostFlags, "--"+fl)
+		}
+	}
+
+	unitText, envText := buildComputeSystemdUnit(computeServiceUnitConfig{
+		BinaryPath: exePath,
+		HostUser:   targetUser,
+		UserHome:   uInfo.HomeDir,
+		APIURL:     apiURL(args),
+		APIKey:     key,
+		HostFlags:  hostFlags,
+	})
+
+	if hasFlag(args, "dry-run") {
+		if hasFlag(args, "json") {
+			printJSON(args, map[string]any{
+				"servicePath": computeSystemdServicePath,
+				"envPath":     computeSystemdEnvPath,
+				"user":        targetUser,
+				"unit":        unitText,
+			})
+			return nil
+		}
+		fmt.Printf("# %s\n%s\n# %s (0600, API key redacted)\nLMX_API_URL=%s\nLMX_API_KEY=%s...\n",
+			computeSystemdServicePath, unitText, computeSystemdEnvPath, apiURL(args), key[:min(12, len(key))])
+		return nil
+	}
+
+	if os.Geteuid() != 0 {
+		return cliError{"root_required", "Installing the systemd service requires root privileges.", []string{"Re-run with: sudo " + exePath + " compute install-service ..."}, nil}
+	}
+	if err := os.MkdirAll(filepath.Dir(computeSystemdEnvPath), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(computeSystemdEnvPath, []byte(envText), 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(computeSystemdServicePath, []byte(unitText), 0o644); err != nil {
+		return err
+	}
+	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	enableArgs := []string{"enable", "lmx-compute-host.service"}
+	if !hasFlag(args, "no-start") {
+		enableArgs = []string{"enable", "--now", "lmx-compute-host.service"}
+	}
+	if out, err := exec.Command("systemctl", enableArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl %s: %v (%s)", strings.Join(enableArgs, " "), err, strings.TrimSpace(string(out)))
+	}
+	fmt.Printf("Installed %s (user=%s, boot firewall enabled).\n", computeSystemdServicePath, targetUser)
+	return nil
+}
+
+func handleComputeUninstallService(_ cliArgs) error {
+	if os.Geteuid() != 0 {
+		return cliError{"root_required", "Uninstalling the systemd service requires root privileges (run with sudo).", nil, nil}
+	}
+	_ = exec.Command("systemctl", "disable", "--now", "lmx-compute-host.service").Run()
+	_ = os.Remove(computeSystemdServicePath)
+	_ = os.Remove(computeSystemdEnvPath)
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	fmt.Println("Removed lmx-compute-host.service and credentials file.")
+	return nil
+}
+
+func handleComputeServiceStatus(_ cliArgs) error {
+	cmd := exec.Command("systemctl", "status", "--no-pager", "lmx-compute-host.service")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
 func handleComputeVerify(args cliArgs) error {
 	specs := detectLocalComputeSpecs()
 	checks := runHostVerificationChecks(specs)
@@ -1587,6 +2071,15 @@ func handleComputeHost(args cliArgs) error {
 		return cliError{"invalid_argument", rtErr.Error(), nil, nil}
 	}
 	templatesOnly := hasFlag(args, "templates-only")
+	exitWhenDrained := hasFlag(args, "exit-when-drained")
+	maxTempLimit := 0
+	if mt := opt(args, "max-temp"); mt != "" {
+		n, mtErr := strconv.Atoi(mt)
+		if mtErr != nil || n < 30 || n > 120 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --max-temp %q (must be 30-120 °C)", mt), nil, nil}
+		}
+		maxTempLimit = n
+	}
 	specs := detectLocalComputeSpecs()
 	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
 	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
@@ -1780,6 +2273,13 @@ func handleComputeHost(args cliArgs) error {
 		hbBody := map[string]any{
 			"status": "ONLINE",
 		}
+		if gpuTel, maxTempC := collectLocalGPUTelemetry(); len(gpuTel) > 0 {
+			hbBody["gpuTelemetry"] = gpuTel
+			if maxTempLimit > 0 && maxTempC >= float64(maxTempLimit) {
+				fmt.Fprintf(os.Stderr, "[thermal-guard] GPU temperature %.0f°C >= %d°C threshold; auto-draining new bookings!\n", maxTempC, maxTempLimit)
+				hbBody["thermalDrain"] = true
+			}
+		}
 		// Run periodic re-validation probe (firewall, Docker, GPU, disk, download Mbps) on startup and every 15 minutes.
 		if lastProbeAt.IsZero() || time.Since(lastProbeAt) >= 15*time.Minute {
 			cachedChecks = runHostVerificationChecks(specs)
@@ -1817,9 +2317,15 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 		res, err := sendHeartbeat(hbBody)
+		var serverDraining bool
+		var serverActiveCount int
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", err)
 		} else {
+			serverDraining, _ = res["draining"].(bool)
+			if ac, ok := res["activeSessionCount"].(float64); ok {
+				serverActiveCount = int(ac)
+			}
 			// Support both multi-card `actions` array and legacy single `action`.
 			var actionList []map[string]any
 			if rawList, ok := res["actions"].([]any); ok && len(rawList) > 0 {
@@ -2068,6 +2574,12 @@ func handleComputeHost(args cliArgs) error {
 					}
 				}
 			}
+		}
+
+		if exitWhenDrained && serverDraining && len(activePods) == 0 && serverActiveCount == 0 {
+			fmt.Println("[drain] machine is drained with 0 active sessions; shutting down host cleanly.")
+			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
+			return nil
 		}
 
 		pollInterval := 3 * time.Second

@@ -63,7 +63,7 @@ var extraOptionNames = map[string]bool{
 	"image": true, "template": true, "ssh-key": true, "disk": true, "max-spend": true,
 	"machine": true, "machine-id": true, "price": true, "gpus": true, "direct-host": true,
 	"ssh-port": true, "region": true, "accelerator": true, "online": true, "role": true,
-	"cpu-cores": true, "ram-gb": true, "prepull": true, "prepull-images": true, "ports": true, "relay": true, "relay-url": true, "blocks": true, "block": true, "templates-only": true, "allow-unhardened-lan": true, "env": true, "onstart": true, "whole-machine": true, "accept-export-terms": true, "follow": true, "new": true, "wait": true, "wait-timeout": true, "min-vram": true, "max-price": true, "runtime": true,
+	"cpu-cores": true, "ram-gb": true, "prepull": true, "prepull-images": true, "ports": true, "relay": true, "relay-url": true, "blocks": true, "block": true, "templates-only": true, "allow-unhardened-lan": true, "env": true, "onstart": true, "whole-machine": true, "accept-export-terms": true, "follow": true, "new": true, "wait": true, "wait-timeout": true, "min-vram": true, "max-price": true, "runtime": true, "drain": true, "undrain": true, "allow-partial-gpu": true, "exit-when-drained": true, "no-start": true, "max-hours": true, "max-temp": true, "service-user": true,
 }
 
 func knownOptionName(name string) bool {
