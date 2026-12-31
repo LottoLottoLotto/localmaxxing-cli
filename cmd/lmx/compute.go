@@ -220,6 +220,13 @@ func handleComputeLaunch(args cliArgs) error {
 		}
 		body["blockHours"] = n
 	}
+	if gOpt := opt(args, "gpus"); gOpt != "" {
+		n, err := strconv.Atoi(gOpt)
+		if err != nil || n < 1 || n > 32 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --gpus %q (must be integer 1-32)", gOpt), nil, nil}
+		}
+		body["gpuCount"] = n
+	}
 	if portsOpt := opt(args, "ports"); portsOpt != "" {
 		ports, err := parseComputePorts(portsOpt)
 		if err != nil {
@@ -640,6 +647,8 @@ type computeStartOpts struct {
 	DockerImage     string
 	SSHPubKey       string
 	GPUs            string
+	GPUIndices      []int
+	PortSlot        int
 	AcceleratorType string
 	SSHPort         int
 	ExposedPorts    []int
@@ -744,6 +753,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	if o.BindLocalOnly {
 		bindPrefix = "127.0.0.1:"
 	}
+	localSSHPort := o.SSHPort + o.PortSlot
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
@@ -769,7 +779,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
 		"-v", volName + ":/workspace:rw",
 		"-w", "/workspace",
-		"-p", fmt.Sprintf("%s%d:22", bindPrefix, o.SSHPort),
+		"-p", fmt.Sprintf("%s%d:22", bindPrefix, localSSHPort),
 	}
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
@@ -782,7 +792,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		if p == 22 || p < 1024 || p > 60000 {
 			continue
 		}
-		hostPort := 20000 + p
+		hostPort := 20000 + p + o.PortSlot*10
 		if hostPort > 65000 {
 			continue
 		}
@@ -795,9 +805,24 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		webURLs[strconv.Itoa(p)] = urlStr
 	}
 	if o.AcceleratorType == "cuda" {
-		dockerArgs = append(dockerArgs, "--gpus", o.GPUs)
+		gpuFlag := o.GPUs
+		if len(o.GPUIndices) > 0 {
+			parts := make([]string, len(o.GPUIndices))
+			for i, idx := range o.GPUIndices {
+				parts[i] = strconv.Itoa(idx)
+			}
+			gpuFlag = "device=" + strings.Join(parts, ",")
+		}
+		dockerArgs = append(dockerArgs, "--gpus", gpuFlag)
 	} else if o.AcceleratorType == "tenstorrent" {
-		dockerArgs = append(dockerArgs, "--device", "/dev/tenstorrent:/dev/tenstorrent")
+		if len(o.GPUIndices) > 0 {
+			for _, idx := range o.GPUIndices {
+				dev := fmt.Sprintf("/dev/tenstorrent/%d", idx)
+				dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
+			}
+		} else {
+			dockerArgs = append(dockerArgs, "--device", "/dev/tenstorrent:/dev/tenstorrent")
+		}
 	}
 	dockerArgs = append(dockerArgs, o.DockerImage, "sh", "-c", bootCmd)
 
@@ -972,6 +997,9 @@ func handleComputeHost(args cliArgs) error {
 		if directHost != "" {
 			payload["directHost"] = directHost
 		}
+		if hasFlag(args, "whole-machine") {
+			payload["allowPartialGpu"] = false
+		}
 		created, err := fetchJSON("POST", apiURL(args)+"/api/compute/machines", key, payload)
 		if err != nil {
 			return err
@@ -996,16 +1024,38 @@ func handleComputeHost(args cliArgs) error {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	var activeSessionID string
-	var activeContainerID string
-	var activeSSHFingerprint string
-	var activeTunnel *computetunnel.Client
-	var activeDiskLimitBytes int64
-	var leaseExpiresAt time.Time
-	closeActiveTunnel := func() {
-		if activeTunnel != nil {
-			_ = activeTunnel.Close()
-			activeTunnel = nil
+	type activeComputePod struct {
+		sessionID       string
+		containerID     string
+		sshFingerprint  string
+		portSlot        int
+		tunnel          *computetunnel.Client
+		diskLimitBytes  int64
+		leaseExpiresAt  time.Time
+	}
+	activePods := map[string]*activeComputePod{}
+	usedSlots := map[int]bool{}
+	allocSlot := func() int {
+		for i := 0; i < 64; i++ {
+			if !usedSlots[i] {
+				usedSlots[i] = true
+				return i
+			}
+		}
+		return 0
+	}
+	teardownPod := func(sid string, fallbackCID string) {
+		if pod, ok := activePods[sid]; ok {
+			if pod.tunnel != nil {
+				_ = pod.tunnel.Close()
+			}
+			stopComputeContainer(firstNonEmpty(pod.containerID, fallbackCID), sid)
+			delete(usedSlots, pod.portSlot)
+			delete(activePods, sid)
+			return
+		}
+		if fallbackCID != "" || sid != "" {
+			stopComputeContainer(fallbackCID, sid)
 		}
 	}
 
@@ -1036,33 +1086,26 @@ func handleComputeHost(args cliArgs) error {
 	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; Ctrl+C to stop)...\n", apiURL(args))
 
 	for {
-		// Enforce local lease TTL if we lose server contact while hosting a container.
-		if activeContainerID != "" && !leaseExpiresAt.IsZero() && time.Now().After(leaseExpiresAt) {
-			fmt.Printf("[lease expired] stopping container %s\n", activeContainerID)
-			closeActiveTunnel()
-			stopComputeContainer(activeContainerID, activeSessionID)
-			activeContainerID = ""
-			activeSessionID = ""
-			activeDiskLimitBytes = 0
-		}
-		// Enforce workspace disk quota watchdog.
-		if activeContainerID != "" && activeDiskLimitBytes > 0 {
-			used := containerWorkspaceBytes(activeContainerID)
-			if used > activeDiskLimitBytes {
-				fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, activeDiskLimitBytes, activeSessionID)
-				closeActiveTunnel()
-				stopComputeContainer(activeContainerID, activeSessionID)
-				_, _ = sendHeartbeat(map[string]any{
-					"sessionUpdate": map[string]any{
-						"sessionId":     activeSessionID,
-						"status":        "FAILED",
-						"failureReason": "disk_quota_exceeded",
-					},
-				})
-				activeContainerID = ""
-				activeSessionID = ""
-				activeDiskLimitBytes = 0
-				leaseExpiresAt = time.Time{}
+		// Enforce per-pod lease TTL & workspace disk quota watchdogs.
+		for sid, pod := range activePods {
+			if !pod.leaseExpiresAt.IsZero() && time.Now().After(pod.leaseExpiresAt) {
+				fmt.Printf("[lease expired] stopping session %s (%s)\n", sid, pod.containerID)
+				teardownPod(sid, pod.containerID)
+				continue
+			}
+			if pod.diskLimitBytes > 0 {
+				used := containerWorkspaceBytes(pod.containerID)
+				if used > pod.diskLimitBytes {
+					fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, pod.diskLimitBytes, sid)
+					teardownPod(sid, pod.containerID)
+					_, _ = sendHeartbeat(map[string]any{
+						"sessionUpdate": map[string]any{
+							"sessionId":     sid,
+							"status":        "FAILED",
+							"failureReason": "disk_quota_exceeded",
+						},
+					})
+				}
 			}
 		}
 
@@ -1070,48 +1113,47 @@ func handleComputeHost(args cliArgs) error {
 			"status":     "ONLINE",
 			"hostChecks": runHostVerificationChecks(specs),
 		}
-		if activeContainerID != "" && activeSessionID != "" && activeSSHFingerprint == "" {
-			if fp := readContainerSSHFingerprintOnce(activeContainerID); fp != "" {
-				activeSSHFingerprint = fp
-				hbBody["sessionUpdate"] = map[string]any{
-					"sessionId":          activeSessionID,
-					"status":             "RUNNING",
-					"sshHostFingerprint": fp,
+		for sid, pod := range activePods {
+			if pod.sshFingerprint == "" {
+				if fp := readContainerSSHFingerprintOnce(pod.containerID); fp != "" {
+					pod.sshFingerprint = fp
+					hbBody["sessionUpdate"] = map[string]any{
+						"sessionId":          sid,
+						"status":             "RUNNING",
+						"sshHostFingerprint": fp,
+					}
+					break
 				}
 			}
 		}
 		res, err := sendHeartbeat(hbBody)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", err)
-		} else if action := asObject(res["action"]); action != nil {
-			switch computeStringField(action, "type") {
-			case "start":
-				sid := computeStringField(action, "sessionId")
-				img := computeStringField(action, "dockerImage")
-				pub := computeStringField(action, "sshPublicKey")
-				var exposed []int
-				if rawPorts, ok := action["exposedPorts"].([]any); ok {
-					for _, rp := range rawPorts {
-						if n, ok := rp.(float64); ok && n > 0 {
-							exposed = append(exposed, int(n))
-						}
+		} else {
+			// Support both multi-card `actions` array and legacy single `action`.
+			var actionList []map[string]any
+			if rawList, ok := res["actions"].([]any); ok && len(rawList) > 0 {
+				for _, item := range rawList {
+					if obj := asObject(item); obj != nil {
+						actionList = append(actionList, obj)
 					}
 				}
-				var envVars map[string]string
-				if rawEnv, ok := action["envVars"].(map[string]any); ok {
-					envVars = make(map[string]string, len(rawEnv))
-					for ek, ev := range rawEnv {
-						if vs, ok := ev.(string); ok {
-							envVars[ek] = vs
-						}
+			} else if single := asObject(res["action"]); single != nil {
+				actionList = append(actionList, single)
+			}
+
+			for _, action := range actionList {
+				switch computeStringField(action, "type") {
+				case "start":
+					sid := computeStringField(action, "sessionId")
+					if sid == "" {
+						continue
 					}
-				}
-				onStartScript := computeStringField(action, "onStartScript")
-				diskReq := specs.DiskGb
-				if d, ok := action["diskGb"].(float64); ok && d > 0 {
-					diskReq = int(d)
-				}
-				if sid != "" && sid != activeSessionID {
+					if _, already := activePods[sid]; already {
+						continue
+					}
+					img := computeStringField(action, "dockerImage")
+					pub := computeStringField(action, "sshPublicKey")
 					if templatesOnly && !isApprovedComputeTemplateImage(img) {
 						fmt.Fprintf(os.Stderr, "[start] rejected unapproved custom image %q (--templates-only enabled)\n", img)
 						_, _ = sendHeartbeat(map[string]any{
@@ -1123,12 +1165,58 @@ func handleComputeHost(args cliArgs) error {
 						})
 						continue
 					}
-					fmt.Printf("[start] provisioning session %s (%s · %dc/%dG RAM/%dG shm)...\n", sid, img, allocCores, allocRAM, allocShm)
+					var exposed []int
+					if rawPorts, ok := action["exposedPorts"].([]any); ok {
+						for _, rp := range rawPorts {
+							if n, ok := rp.(float64); ok && n > 0 {
+								exposed = append(exposed, int(n))
+							}
+						}
+					}
+					var gpuIndices []int
+					if rawIdx, ok := action["gpuIndices"].([]any); ok {
+						for _, ri := range rawIdx {
+							if n, ok := ri.(float64); ok && n >= 0 {
+								gpuIndices = append(gpuIndices, int(n))
+							}
+						}
+					}
+					reqGpus := len(gpuIndices)
+					if gc, ok := action["gpuCount"].(float64); ok && int(gc) > 0 {
+						reqGpus = int(gc)
+					}
+					if reqGpus <= 0 {
+						reqGpus = max(1, specs.GPUCount)
+					}
+					totalGpus := max(1, specs.GPUCount)
+					podCores := max(1, (allocCores*reqGpus)/totalGpus)
+					podRAM := max(2, (allocRAM*reqGpus)/totalGpus)
+					podShm := max(1, (allocShm*reqGpus)/totalGpus)
+
+					var envVars map[string]string
+					if rawEnv, ok := action["envVars"].(map[string]any); ok {
+						envVars = make(map[string]string, len(rawEnv))
+						for ek, ev := range rawEnv {
+							if vs, ok := ev.(string); ok {
+								envVars[ek] = vs
+							}
+						}
+					}
+					onStartScript := computeStringField(action, "onStartScript")
+					diskReq := specs.DiskGb
+					if d, ok := action["diskGb"].(float64); ok && d > 0 {
+						diskReq = int(d)
+					}
+					slot := allocSlot()
+					localSSHPort := sshPort + slot
+					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
 					cid, webURLs, startErr := startComputeContainer(computeStartOpts{
 						SessionID:       sid,
 						DockerImage:     img,
 						SSHPubKey:       pub,
 						GPUs:            gpus,
+						GPUIndices:      gpuIndices,
+						PortSlot:        slot,
 						AcceleratorType: specs.AcceleratorType,
 						SSHPort:         sshPort,
 						ExposedPorts:    exposed,
@@ -1136,12 +1224,13 @@ func handleComputeHost(args cliArgs) error {
 						OnStartScript:   onStartScript,
 						PublicHost:      directHost,
 						BindLocalOnly:   relayURL != "",
-						CPUCores:        allocCores,
-						RAMGb:           allocRAM,
-						ShmGb:           allocShm,
+						CPUCores:        podCores,
+						RAMGb:           podRAM,
+						ShmGb:           podShm,
 						DiskGb:          diskReq,
 					})
 					if startErr != nil {
+						delete(usedSlots, slot)
 						fmt.Fprintf(os.Stderr, "[start] failed: %v\n", startErr)
 						_, _ = sendHeartbeat(map[string]any{
 							"sessionUpdate": map[string]any{
@@ -1150,128 +1239,132 @@ func handleComputeHost(args cliArgs) error {
 								"failureReason": startErr.Error(),
 							},
 						})
-					} else {
-						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
-						pubSSHPort := sshPort
-						if relayURL != "" {
-							localTargets := map[int]string{
-								22: fmt.Sprintf("127.0.0.1:%d", sshPort),
-							}
-							for _, p := range exposed {
-								if p == 22 || p < 1024 || p > 60000 || 20000+p > 65000 {
-									continue
-								}
-								localTargets[p] = fmt.Sprintf("127.0.0.1:%d", 20000+p)
-							}
-							dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
-							tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
-								RelayURL:     relayURL,
-								BearerToken:  key,
-								MachineID:    machineID,
-								SessionID:    sid,
-								LocalTargets: localTargets,
-							})
-							dialCancel()
-							if tunErr != nil {
-								fmt.Fprintf(os.Stderr, "[tunnel] failed: %v\n", tunErr)
-								stopComputeContainer(cid, sid)
-								_, _ = sendHeartbeat(map[string]any{
-									"sessionUpdate": map[string]any{
-										"sessionId":     sid,
-										"status":        "FAILED",
-										"failureReason": "relay_tunnel_failed: " + tunErr.Error(),
-									},
-								})
+						continue
+					}
+					hostAddr := firstNonEmpty(directHost, "127.0.0.1")
+					pubSSHPort := localSSHPort
+					var podTunnel *computetunnel.Client
+					if relayURL != "" {
+						localTargets := map[int]string{
+							22: fmt.Sprintf("127.0.0.1:%d", localSSHPort),
+						}
+						for _, p := range exposed {
+							if p == 22 || p < 1024 || p > 60000 || 20000+p+slot*10 > 65000 {
 								continue
 							}
-							activeTunnel = tun
-							hostAddr = tun.PublicHost
-							if p22, ok := tun.Ports[22]; ok {
-								pubSSHPort = p22
-							}
-							for k, origURL := range webURLs {
-								if cp, err := strconv.Atoi(k); err == nil {
-									if pubP, ok := tun.Ports[cp]; ok {
-										if u, uErr := url.Parse(origURL); uErr == nil {
-											u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
-											webURLs[k] = u.String()
-										}
+							localTargets[p] = fmt.Sprintf("127.0.0.1:%d", 20000+p+slot*10)
+						}
+						dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+						tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
+							RelayURL:     relayURL,
+							BearerToken:  key,
+							MachineID:    machineID,
+							SessionID:    sid,
+							LocalTargets: localTargets,
+						})
+						dialCancel()
+						if tunErr != nil {
+							fmt.Fprintf(os.Stderr, "[tunnel] failed: %v\n", tunErr)
+							stopComputeContainer(cid, sid)
+							delete(usedSlots, slot)
+							_, _ = sendHeartbeat(map[string]any{
+								"sessionUpdate": map[string]any{
+									"sessionId":     sid,
+									"status":        "FAILED",
+									"failureReason": "relay_tunnel_failed: " + tunErr.Error(),
+								},
+							})
+							continue
+						}
+						podTunnel = tun
+						hostAddr = tun.PublicHost
+						if p22, ok := tun.Ports[22]; ok {
+							pubSSHPort = p22
+						}
+						for k, origURL := range webURLs {
+							if cp, err := strconv.Atoi(k); err == nil {
+								if pubP, ok := tun.Ports[cp]; ok {
+									if u, uErr := url.Parse(origURL); uErr == nil {
+										u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
+										webURLs[k] = u.String()
 									}
 								}
 							}
-							fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
 						}
-						activeSessionID = sid
-						activeContainerID = cid
-						activeDiskLimitBytes = int64(diskReq) * 1024 * 1024 * 1024
-						leaseExpiresAt = time.Now().Add(5 * time.Minute)
-						hostFP := readContainerSSHFingerprint(cid)
-						activeSSHFingerprint = hostFP
-						if hostFP != "" {
-							fmt.Printf("[ssh] host key fingerprint: %s\n", hostFP)
-						}
-						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
-						update := map[string]any{
-							"sessionId":   sid,
-							"status":      "RUNNING",
-							"containerId": cid,
-							"sshHost":     hostAddr,
-							"sshPort":     pubSSHPort,
-						}
-						if hostFP != "" {
-							update["sshHostFingerprint"] = hostFP
-						}
-						if len(webURLs) > 0 {
-							update["webUrls"] = webURLs
-						}
-						_, _ = sendHeartbeat(map[string]any{"sessionUpdate": update})
+						fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
 					}
-				}
-			case "stop":
-				sid := computeStringField(action, "sessionId")
-				cid := firstNonEmpty(computeStringField(action, "containerId"), activeContainerID)
-				fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
-				closeActiveTunnel()
-				stopComputeContainer(cid, sid)
-				activeContainerID = ""
-				activeSessionID = ""
-				activeSSHFingerprint = ""
-				leaseExpiresAt = time.Time{}
-				_, _ = sendHeartbeat(map[string]any{
-					"sessionUpdate": map[string]any{
-						"sessionId": sid,
-						"status":    "STOPPED",
-					},
-				})
-			case "keepalive":
-				if exp := computeStringField(action, "leaseExpiresAt"); exp != "" {
-					if t, err := time.Parse(time.RFC3339, exp); err == nil {
-						leaseExpiresAt = t
+					hostFP := readContainerSSHFingerprint(cid)
+					if hostFP != "" {
+						fmt.Printf("[ssh] host key fingerprint: %s\n", hostFP)
+					}
+					activePods[sid] = &activeComputePod{
+						sessionID:      sid,
+						containerID:    cid,
+						sshFingerprint: hostFP,
+						portSlot:       slot,
+						tunnel:         podTunnel,
+						diskLimitBytes: int64(diskReq) * 1024 * 1024 * 1024,
+						leaseExpiresAt: time.Now().Add(5 * time.Minute),
+					}
+					fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
+					update := map[string]any{
+						"sessionId":   sid,
+						"status":      "RUNNING",
+						"containerId": cid,
+						"sshHost":     hostAddr,
+						"sshPort":     pubSSHPort,
+					}
+					if hostFP != "" {
+						update["sshHostFingerprint"] = hostFP
+					}
+					if len(webURLs) > 0 {
+						update["webUrls"] = webURLs
+					}
+					_, _ = sendHeartbeat(map[string]any{"sessionUpdate": update})
+
+				case "stop":
+					sid := computeStringField(action, "sessionId")
+					cid := computeStringField(action, "containerId")
+					fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
+					teardownPod(sid, cid)
+					_, _ = sendHeartbeat(map[string]any{
+						"sessionUpdate": map[string]any{
+							"sessionId": sid,
+							"status":    "STOPPED",
+						},
+					})
+
+				case "keepalive":
+					sid := computeStringField(action, "sessionId")
+					if pod, ok := activePods[sid]; ok {
+						if exp := computeStringField(action, "leaseExpiresAt"); exp != "" {
+							if t, err := time.Parse(time.RFC3339, exp); err == nil {
+								pod.leaseExpiresAt = t
+							}
+						}
 					}
 				}
 			}
 		}
 
 		pollInterval := 3 * time.Second
-		if activeContainerID != "" {
+		if len(activePods) >= max(1, specs.GPUCount) {
 			pollInterval = 10 * time.Second
 		}
 		select {
 		case <-sigCh:
 			fmt.Println("\nShutting down compute host...")
-			closeActiveTunnel()
-			if activeContainerID != "" {
-				stopComputeContainer(activeContainerID, activeSessionID)
+			for sid, pod := range activePods {
+				teardownPod(sid, pod.containerID)
 				_, _ = sendHeartbeat(map[string]any{
 					"status": "OFFLINE",
 					"sessionUpdate": map[string]any{
-						"sessionId": activeSessionID,
+						"sessionId": sid,
 						"status":    "STOPPED",
 					},
 				})
-			} else {
-				_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			}
+			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			return nil
 		case <-time.After(pollInterval):
 		}
