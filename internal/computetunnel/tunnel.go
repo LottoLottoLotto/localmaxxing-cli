@@ -16,6 +16,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,15 +31,16 @@ const (
 	DefaultPortMin    = 30000
 	DefaultPortMax    = 31000
 	MaxPortsPerTunnel = 8
-	MaxActiveTunnels  = 256
+	MaxActiveTunnels  = 1024
 )
 
 // HandshakeResponse is sent by the relay as a single JSON WebSocket text frame
 // right after WebSocket upgrade, before switching the connection to binary yamux.
 type HandshakeResponse struct {
-	PublicHost string      `json:"publicHost"`
-	Ports      map[int]int `json:"ports"` // containerPort -> allocated public TCP port on relay
-	Error      string      `json:"error,omitempty"`
+	PublicHost  string      `json:"publicHost"`
+	ProxyDomain string      `json:"proxyDomain,omitempty"` // e.g. "proxy.localmaxxing.com" for https://<session>-<port>.<proxyDomain>
+	Ports       map[int]int `json:"ports"`                 // containerPort -> allocated public TCP port on relay
+	Error       string      `json:"error,omitempty"`
 }
 
 // AuthorizeFunc validates a connecting compute host's credentials.
@@ -47,6 +50,7 @@ type AuthorizeFunc func(ctx context.Context, bearerToken, machineID, sessionID s
 // ServerConfig configures the Compute NAT reverse-tunnel relay server.
 type ServerConfig struct {
 	PublicHost   string
+	ProxyDomain  string // optional wildcard HTTPS proxy base domain (e.g. "proxy.localmaxxing.com")
 	BindHost     string // defaults to "0.0.0.0"
 	PortMin      int
 	PortMax      int
@@ -58,29 +62,33 @@ type ServerConfig struct {
 }
 
 // Server accepts outbound host WebSockets on /compute/tunnel and exposes public
-// TCP listeners that forward renter connections to the host over yamux.
+// TCP listeners (and optional wildcard HTTPS subdomain reverse-proxying) that
+// forward renter connections to the host over yamux.
 type Server struct {
-	publicHost string
-	bindHost   string
-	portMin    int
-	portMax    int
-	maxTunnels int
-	authorize  AuthorizeFunc
-	logger     *slog.Logger
+	publicHost  string
+	proxyDomain string
+	bindHost    string
+	portMin     int
+	portMax     int
+	maxTunnels  int
+	authorize   AuthorizeFunc
+	logger      *slog.Logger
 
-	mu       sync.Mutex
-	usedPort map[int]bool
-	tunnels  map[*activeTunnel]struct{}
-	closed   bool
+	mu        sync.Mutex
+	usedPort  map[int]bool
+	tunnels   map[*activeTunnel]struct{}
+	bySession map[string]*activeTunnel
+	closed    bool
 }
 
 type activeTunnel struct {
-	sessionID string
-	machineID string
-	ports     []int
-	listeners []net.Listener
-	ymux      *yamux.Session
-	cancel    context.CancelFunc
+	sessionID    string
+	machineID    string
+	allowedPorts map[int]bool
+	ports        []int
+	listeners    []net.Listener
+	ymux         *yamux.Session
+	cancel       context.CancelFunc
 }
 
 // NewServer constructs a Compute NAT reverse-tunnel server.
@@ -117,15 +125,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		authFn = defaultAuthorizer(strings.TrimRight(cfg.SiteURL, "/"), strings.TrimSpace(cfg.TunnelSecret))
 	}
 	return &Server{
-		publicHost: pub,
-		bindHost:   bind,
-		portMin:    pMin,
-		portMax:    pMax,
-		maxTunnels: maxT,
-		authorize:  authFn,
-		logger:     logger,
-		usedPort:   make(map[int]bool),
-		tunnels:    make(map[*activeTunnel]struct{}),
+		publicHost:  pub,
+		proxyDomain: strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.ProxyDomain), ".")),
+		bindHost:    bind,
+		portMin:     pMin,
+		portMax:     pMax,
+		maxTunnels:  maxT,
+		authorize:   authFn,
+		logger:      logger,
+		usedPort:    make(map[int]bool),
+		tunnels:     make(map[*activeTunnel]struct{}),
+		bySession:   make(map[string]*activeTunnel),
 	}, nil
 }
 
@@ -209,8 +219,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Send allocated ports before switching the WebSocket to binary yamux mode.
 	hsBytes, _ := json.Marshal(HandshakeResponse{
-		PublicHost: s.publicHost,
-		Ports:      allocated,
+		PublicHost:  s.publicHost,
+		ProxyDomain: s.proxyDomain,
+		Ports:       allocated,
 	})
 	hsCtx, hsCancel := context.WithTimeout(r.Context(), 10*time.Second)
 	err = ws.Write(hsCtx, websocket.MessageText, hsBytes)
@@ -239,13 +250,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, pubPort := range allocated {
 		allocSlice = append(allocSlice, pubPort)
 	}
+	allowedSet := make(map[int]bool, len(ports))
+	for _, cp := range ports {
+		allowedSet[cp] = true
+	}
 	at := &activeTunnel{
-		sessionID: sessionID,
-		machineID: machineID,
-		ports:     allocSlice,
-		listeners: listeners,
-		ymux:      ymux,
-		cancel:    tunnelCancel,
+		sessionID:    sessionID,
+		machineID:    machineID,
+		allowedPorts: allowedSet,
+		ports:        allocSlice,
+		listeners:    listeners,
+		ymux:         ymux,
+		cancel:       tunnelCancel,
 	}
 	if !s.registerTunnel(at) {
 		tunnelCancel()
@@ -286,6 +302,9 @@ func (s *Server) registerTunnel(at *activeTunnel) bool {
 		return false
 	}
 	s.tunnels[at] = struct{}{}
+	if at.sessionID != "" {
+		s.bySession[strings.ToLower(at.sessionID)] = at
+	}
 	return true
 }
 
@@ -353,10 +372,82 @@ func (s *Server) cleanupTunnel(at *activeTunnel) {
 	_ = at.ymux.Close()
 	s.mu.Lock()
 	delete(s.tunnels, at)
+	if at.sessionID != "" && s.bySession[strings.ToLower(at.sessionID)] == at {
+		delete(s.bySession, strings.ToLower(at.sessionID))
+	}
 	for _, p := range at.ports {
 		delete(s.usedPort, p)
 	}
 	s.mu.Unlock()
+}
+
+// MatchProxyHost reports whether `hostHeader` matches `<sessionId>-<port>.<proxyDomain>`
+// and returns the lowercase sessionId and container port.
+func (s *Server) MatchProxyHost(hostHeader string) (sessionID string, port int, ok bool) {
+	if s.proxyDomain == "" {
+		return "", 0, false
+	}
+	host := strings.ToLower(strings.TrimSpace(hostHeader))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	suffix := "." + s.proxyDomain
+	if !strings.HasSuffix(host, suffix) {
+		return "", 0, false
+	}
+	sub := strings.TrimSuffix(host, suffix)
+	if sub == "" || strings.Contains(sub, ".") {
+		return "", 0, false
+	}
+	dash := strings.LastIndex(sub, "-")
+	if dash <= 0 || dash >= len(sub)-1 {
+		return "", 0, false
+	}
+	p, err := strconv.Atoi(sub[dash+1:])
+	if err != nil || p < 1024 || p > 60000 {
+		return "", 0, false
+	}
+	return sub[:dash], p, true
+}
+
+// ServeProxyHTTP reverse-proxies HTTP and WebSocket requests addressed to
+// `https://<sessionId>-<port>.<proxyDomain>` over the session's yamux tunnel.
+func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
+	sessionID, port, ok := s.MatchProxyHost(r.Host)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	s.mu.Lock()
+	at := s.bySession[sessionID]
+	s.mu.Unlock()
+	if at == nil || !at.allowedPorts[port] {
+		http.Error(w, "compute session or port not available", http.StatusBadGateway)
+		return
+	}
+	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.FlushInterval = -1 // stream SSE / WebSocket frames immediately
+	rp.Transport = &http.Transport{
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			stream, err := at.ymux.Open()
+			if err != nil {
+				return nil, err
+			}
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(port))
+			if _, err := stream.Write(hdr[:]); err != nil {
+				_ = stream.Close()
+				return nil, err
+			}
+			return stream, nil
+		},
+		DisableCompression: true,
+	}
+	rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, _ error) {
+		http.Error(rw, "upstream compute pod unreachable", http.StatusBadGateway)
+	}
+	rp.ServeHTTP(w, r)
 }
 
 // Close closes all active compute tunnels and releases all TCP listeners.
@@ -397,8 +488,9 @@ func proxyIntoYamux(ymux *yamux.Session, containerPort int, renterConn net.Conn)
 
 // Client is a host-side reverse tunnel for one ComputeSession.
 type Client struct {
-	PublicHost string
-	Ports      map[int]int // containerPort -> public TCP port on relay
+	PublicHost  string
+	ProxyDomain string
+	Ports       map[int]int // containerPort -> public TCP port on relay
 
 	cancel context.CancelFunc
 	ymux   *yamux.Session
@@ -494,11 +586,12 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 	}
 
 	c := &Client{
-		PublicHost: hs.PublicHost,
-		Ports:      hs.Ports,
-		cancel:     tunnelCancel,
-		ymux:       ymux,
-		done:       make(chan struct{}),
+		PublicHost:  hs.PublicHost,
+		ProxyDomain: hs.ProxyDomain,
+		Ports:       hs.Ports,
+		cancel:      tunnelCancel,
+		ymux:        ymux,
+		done:        make(chan struct{}),
 	}
 
 	go func() {

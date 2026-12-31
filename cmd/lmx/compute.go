@@ -1333,8 +1333,12 @@ func handleComputeHost(args cliArgs) error {
 						}
 						for k, origURL := range webURLs {
 							if cp, err := strconv.Atoi(k); err == nil {
-								if pubP, ok := tun.Ports[cp]; ok {
-									if u, uErr := url.Parse(origURL); uErr == nil {
+								if u, uErr := url.Parse(origURL); uErr == nil {
+									if tun.ProxyDomain != "" {
+										u.Scheme = "https"
+										u.Host = fmt.Sprintf("%s-%d.%s", strings.ToLower(sid), cp, tun.ProxyDomain)
+										webURLs[k] = u.String()
+									} else if pubP, ok := tun.Ports[cp]; ok {
 										u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
 										webURLs[k] = u.String()
 									}

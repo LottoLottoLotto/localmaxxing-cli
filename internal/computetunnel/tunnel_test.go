@@ -41,9 +41,10 @@ func TestComputeTunnelTCPAndHTTPForwarding(t *testing.T) {
 	defer httpBackend.Close()
 	httpAddr := strings.TrimPrefix(httpBackend.URL, "http://")
 
-	// 2. Start the Compute NAT reverse-tunnel relay server.
+	// 2. Start the Compute NAT reverse-tunnel relay server (with wildcard HTTPS proxy domain).
 	srv, err := NewServer(ServerConfig{
 		PublicHost:   "127.0.0.1",
+		ProxyDomain:  "proxy.localmaxxing.com",
 		BindHost:     "127.0.0.1",
 		PortMin:      39100,
 		PortMax:      39120,
@@ -54,7 +55,13 @@ func TestComputeTunnelTCPAndHTTPForwarding(t *testing.T) {
 	}
 	defer srv.Close()
 
-	relayHTTP := httptest.NewServer(srv)
+	relayHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := srv.MatchProxyHost(r.Host); ok {
+			srv.ServeProxyHTTP(w, r)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
 	defer relayHTTP.Close()
 	wsURL := "ws" + strings.TrimPrefix(relayHTTP.URL, "http")
 
@@ -119,6 +126,22 @@ func TestComputeTunnelTCPAndHTTPForwarding(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || string(body) != "jupyter-live:/api/kernels" {
 		t.Fatalf("unexpected HTTP response: %d %q", resp.StatusCode, string(body))
+	}
+
+	// 6b. Renter hits wildcard subdomain proxy (https://cs_1-8888.proxy.localmaxxing.com/api/kernels).
+	if client.ProxyDomain != "proxy.localmaxxing.com" {
+		t.Fatalf("expected ProxyDomain proxy.localmaxxing.com, got %q", client.ProxyDomain)
+	}
+	proxyReq, _ := http.NewRequest("GET", relayHTTP.URL+"/api/kernels?token=abc", nil)
+	proxyReq.Host = "cs_1-8888.proxy.localmaxxing.com"
+	proxyResp, err := http.DefaultClient.Do(proxyReq)
+	if err != nil {
+		t.Fatalf("wildcard proxy request failed: %v", err)
+	}
+	proxyBody, _ := io.ReadAll(proxyResp.Body)
+	_ = proxyResp.Body.Close()
+	if proxyResp.StatusCode != 200 || string(proxyBody) != "jupyter-live:/api/kernels" {
+		t.Fatalf("unexpected wildcard proxy response: %d %q", proxyResp.StatusCode, string(proxyBody))
 	}
 
 	// 7. Close tunnel and verify relay releases ports & drops ActiveCount to 0.

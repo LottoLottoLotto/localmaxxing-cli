@@ -101,11 +101,18 @@ func main() {
 		if err != nil {
 			fail(err.Error())
 		}
+		maxTunnels, err := envInt("LMX_COMPUTE_MAX_TUNNELS", computetunnel.MaxActiveTunnels, 1)
+		if err != nil {
+			fail(err.Error())
+		}
+		proxyDomain := os.Getenv("LMX_COMPUTE_PROXY_DOMAIN")
 		computeSrv, err = computetunnel.NewServer(computetunnel.ServerConfig{
 			PublicHost:   computeHost,
+			ProxyDomain:  proxyDomain,
 			BindHost:     envOr("LMX_COMPUTE_BIND_HOST", "0.0.0.0"),
 			PortMin:      portMin,
 			PortMax:      portMax,
+			MaxTunnels:   maxTunnels,
 			SiteURL:      siteURL,
 			TunnelSecret: os.Getenv("LMX_COMPUTE_TUNNEL_SECRET"),
 			Logger:       logger,
@@ -119,9 +126,13 @@ func main() {
 				computeSrv.ServeHTTP(w, r)
 				return
 			}
+			if _, _, ok := computeSrv.MatchProxyHost(r.Host); ok {
+				computeSrv.ServeProxyHTTP(w, r)
+				return
+			}
 			baseHandler.ServeHTTP(w, r)
 		})
-		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "portMin", portMin, "portMax", portMax)
+		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "proxyDomain", proxyDomain, "portMin", portMin, "portMax", portMax, "maxTunnels", maxTunnels)
 	}
 	servers := []*http.Server{
 		{Addr: publicAddr, Handler: publicHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10},
