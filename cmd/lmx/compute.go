@@ -160,15 +160,20 @@ func readDefaultSSHPubKey(pathFlag string) (string, error) {
 		return strings.TrimSpace(string(b)), nil
 	}
 	home, _ := os.UserHomeDir()
-	for _, name := range []string{"id_ed25519.pub", "id_rsa.pub"} {
+	for _, name := range []string{"id_ecdsa.pub", "id_ed25519.pub", "id_rsa.pub"} {
 		p := filepath.Join(home, ".ssh", name)
 		if b, err := os.ReadFile(p); err == nil {
-			if s := strings.TrimSpace(string(b)); s != "" {
+			s := strings.TrimSpace(string(b))
+			// Skip deprecated P-256 ECDSA keys (Dec 2026 NSA/NIST PQC advisory); allow P-384/P-521.
+			if strings.HasPrefix(s, "ecdsa-sha2-nistp256 ") {
+				continue
+			}
+			if s != "" {
 				return s, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("no SSH public key found in ~/.ssh/{id_ed25519,id_rsa}.pub; pass --ssh-key PATH")
+	return "", fmt.Errorf("no SSH public key found in ~/.ssh/{id_ecdsa,id_ed25519,id_rsa}.pub; pass --ssh-key PATH")
 }
 
 func handleComputeLaunch(args cliArgs) error {
@@ -546,8 +551,10 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"grep -q 'cd /workspace' /root/.profile 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.profile && " +
 		"(command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
 		"ssh-keygen -A >/dev/null 2>&1 && " +
+		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
+		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
 		jupyterCmd +
-		"exec /usr/sbin/sshd -D -e -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
+		"exec /usr/sbin/sshd -D -e $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
 	dockerArgs := []string{
 		"run", "-d",
