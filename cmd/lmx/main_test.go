@@ -724,7 +724,8 @@ func TestCanonicalPromptRejectsOtherPromptOptions(t *testing.T) {
 }
 
 func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
-	delays := []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond, 20 * time.Millisecond, 25 * time.Millisecond}
+	// The last reply, to the 4k prefill prompt, is slow enough to shift the average if it were counted.
+	delays := []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond, 20 * time.Millisecond, 25 * time.Millisecond, 200 * time.Millisecond}
 	var callIdx int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -754,7 +755,7 @@ func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
 	args := cliArgs{
 		opts: map[string]string{
 			"base-url":         server.URL,
-			"api-url":          "http://127.0.0.1:1", // offline fallback to embedded 5 prompts
+			"api-url":          "http://127.0.0.1:1", // offline fallback to the 6 embedded prompts
 			"canonical-prompt": "all",
 			"warmup":           "0",
 			"iterations":       "1",
@@ -767,8 +768,8 @@ func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
 		t.Fatalf("measureOpenAIEndpoint spectrum: %v", err)
 	}
 	spectrum := anySlice(metrics["promptSpectrum"])
-	if len(spectrum) != 5 {
-		t.Fatalf("promptSpectrum length = %d, want 5", len(spectrum))
+	if len(spectrum) != 6 {
+		t.Fatalf("promptSpectrum length = %d, want 6 (5 decode + 4k prefill)", len(spectrum))
 	}
 	seen := map[string]bool{}
 	var catSpeeds []float64
@@ -778,7 +779,7 @@ func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
 		seen[cat] = true
 		if s := numberField(entry, "tokSOut"); s <= 0 {
 			t.Fatalf("category %q tokSOut = %v, want > 0", cat, s)
-		} else {
+		} else if cat != "prefill" { // measures prompt processing: not part of the decode average
 			catSpeeds = append(catSpeeds, s)
 		}
 		if len(stringValue(entry["promptSha256"])) != 64 {
@@ -788,7 +789,7 @@ func TestRemoteSpeedTestCanonicalSpectrum(t *testing.T) {
 			t.Fatalf("category %q missing outputSample", cat)
 		}
 	}
-	for _, wantCat := range []string{"prose", "code", "reasoning", "json", "summarize"} {
+	for _, wantCat := range []string{"prose", "code", "reasoning", "json", "summarize", "prefill"} {
 		if !seen[wantCat] {
 			t.Fatalf("missing category %q in promptSpectrum", wantCat)
 		}
