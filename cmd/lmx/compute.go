@@ -35,11 +35,13 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeHost(args)
 	case "setup-firewall":
 		return handleComputeSetupFirewall(args)
+	case "verify":
+		return handleComputeVerify(args)
 	}
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, sessions, ssh, stop, host, or setup-firewall."},
+		[]string{"Use lmx compute ls, launch, sessions, ssh, stop, host, verify, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -226,6 +228,18 @@ func handleComputeLaunch(args cliArgs) error {
 		if len(ports) > 0 {
 			body["exposedPorts"] = ports
 		}
+	}
+	if envOpt := opt(args, "env"); envOpt != "" {
+		envMap, err := parseComputeEnvVars(envOpt)
+		if err != nil {
+			return cliError{"invalid_argument", err.Error(), nil, nil}
+		}
+		if len(envMap) > 0 {
+			body["envVars"] = envMap
+		}
+	}
+	if onStart := opt(args, "onstart"); onStart != "" {
+		body["onStartScript"] = onStart
 	}
 
 	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions", key, body)
@@ -444,12 +458,18 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return nil
 	}
 
-	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local LAN egress.
+	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local LAN egress and outbound SMTP/SMB abuse ports.
 	if err := ensureRule("DOCKER-USER", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
 		return err
 	}
 	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"} {
 		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP"); err != nil {
+			return err
+		}
+	}
+	// Block outbound SMTP (25, 465, 587) and SMB/NetBIOS (135, 137:139, 445) to protect host residential IPs from spam/abuse.
+	for _, port := range []string{"25", "465", "587", "135", "137:139", "445"} {
+		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
 			return err
 		}
 	}
@@ -462,8 +482,141 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return err
 	}
 
-	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local LAN egress AND host INPUT; public internet allowed.\n", computeBridgeIfName)
+	// Record boot-scoped marker in /run (tmpfs, auto-cleared on reboot) so non-root `lmx compute host` can verify firewall state.
+	_ = os.WriteFile("/run/lmx-compute-firewall.ok", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+
+	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local LAN egress, host INPUT, and outbound SMTP/SMB abuse ports; public internet allowed.\n", computeBridgeIfName)
 	return nil
+}
+
+func checkComputeFirewallActive() bool {
+	// Direct iptables check if running with CAP_NET_ADMIN.
+	if exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", "192.168.0.0/16", "-j", "DROP").Run() == nil &&
+		exec.Command("iptables", "-C", "INPUT", "-i", computeBridgeIfName, "-j", "DROP").Run() == nil {
+		return true
+	}
+	// Boot-scoped marker written by `sudo lmx compute setup-firewall` in /run (cleared automatically on reboot).
+	if _, err := os.Stat("/run/lmx-compute-firewall.ok"); err == nil {
+		return true
+	}
+	return false
+}
+
+func isApprovedComputeTemplateImage(img string) bool {
+	low := strings.ToLower(strings.TrimSpace(img))
+	approvedPrefixes := []string{
+		"pytorch/pytorch:",
+		"unsloth/unsloth:",
+		"vllm/vllm-openai:",
+		"jupyter/scipy-notebook:",
+		"ghcr.io/tenstorrent/",
+		"ghcr.io/lottolottolotto/localmaxxing-compute:",
+		"nvidia/cuda:",
+	}
+	for _, p := range approvedPrefixes {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostFreeDiskGb() int64 {
+	var st syscall.Statfs_t
+	for _, p := range []string{"/var/lib/docker", "/"} {
+		if err := syscall.Statfs(p, &st); err == nil && st.Bsize > 0 {
+			return int64(st.Bavail) * int64(st.Bsize) / (1024 * 1024 * 1024)
+		}
+	}
+	return 0
+}
+
+func readContainerSSHFingerprintOnce(containerID string) string {
+	if containerID == "" {
+		return ""
+	}
+	out, err := exec.Command("docker", "exec", containerID, "ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub").Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) >= 2 && strings.HasPrefix(fields[1], "SHA256:") {
+		return fields[1]
+	}
+	return ""
+}
+
+func readContainerSSHFingerprint(containerID string) string {
+	for i := 0; i < 6; i++ {
+		if fp := readContainerSSHFingerprintOnce(containerID); fp != "" {
+			return fp
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return ""
+}
+
+func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
+	dockerOK := exec.Command("docker", "info").Run() == nil
+	gpuOK := specs.AcceleratorType == "cpu" ||
+		(specs.AcceleratorType == "cuda" && exec.Command("nvidia-smi", "-L").Run() == nil) ||
+		(specs.AcceleratorType == "tenstorrent" && specs.GPUCount > 0)
+	return map[string]any{
+		"firewallActive": checkComputeFirewallActive(),
+		"dockerReady":    dockerOK,
+		"gpuReady":       gpuOK,
+		"freeDiskGb":     hostFreeDiskGb(),
+	}
+}
+
+func handleComputeVerify(args cliArgs) error {
+	specs := detectLocalComputeSpecs()
+	checks := runHostVerificationChecks(specs)
+	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 10
+	out := map[string]any{
+		"passed": passed,
+		"specs":  specs,
+		"checks": checks,
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, out)
+		return nil
+	}
+	fmt.Printf("LocalMaxxing Compute Host Verification\n")
+	fmt.Printf("  GPU/Accelerator: %dx %s (%d GB, %s)  [gpuReady=%v]\n", specs.GPUCount, specs.GPUModel, specs.VRAMGb, specs.AcceleratorType, checks["gpuReady"])
+	fmt.Printf("  Docker Runtime:  dockerReady=%v\n", checks["dockerReady"])
+	fmt.Printf("  Host Firewall:   firewallActive=%v\n", checks["firewallActive"])
+	fmt.Printf("  Free Disk:       %d GB\n", checks["freeDiskGb"])
+	if passed {
+		fmt.Println("  Result:          VERIFIED READY")
+		return nil
+	}
+	fmt.Println("  Result:          NOT VERIFIED (fix failing checks above; run `sudo lmx compute setup-firewall` for firewall)")
+	return cliError{"host_verification_failed", "one or more compute host verification checks failed", nil, nil}
+}
+
+func parseComputeEnvVars(raw string) (map[string]string, error) {
+	blocked := map[string]bool{
+		"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "PATH": true,
+		"IFS": true, "BASH_ENV": true, "ENV": true, "PROMPT_COMMAND": true,
+	}
+	out := map[string]string{}
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(s, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid --env entry %q (expected KEY=VALUE)", s)
+		}
+		if blocked[k] {
+			return nil, fmt.Errorf("env var %q cannot be overridden", k)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 func containerWorkspaceBytes(containerID string) int64 {
@@ -490,6 +643,8 @@ type computeStartOpts struct {
 	AcceleratorType string
 	SSHPort         int
 	ExposedPorts    []int
+	EnvVars         map[string]string
+	OnStartScript   string
 	PublicHost      string
 	BindLocalOnly   bool
 	CPUCores        int
@@ -507,6 +662,11 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 	}
 	// Skip docker pull when the image is already cached locally (e.g. via --prepull) for ~2s boots.
 	if err := exec.Command("docker", "image", "inspect", o.DockerImage).Run(); err != nil {
+		freeGb := hostFreeDiskGb()
+		minNeeded := int64(max(10, o.DiskGb))
+		if freeGb > 0 && freeGb < minNeeded {
+			return "", nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
+		}
 		if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
 			return "", nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
@@ -541,6 +701,18 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		jupyterToken = randomHex16()
 	}
 
+	onStartFile := ""
+	onStartCmd := ""
+	if strings.TrimSpace(o.OnStartScript) != "" {
+		onStartFile = filepath.Join(computeWorkspaceRoot, o.SessionID+".onstart.sh")
+		if err := os.WriteFile(onStartFile, []byte("#!/bin/sh\n"+o.OnStartScript+"\n"), 0o700); err != nil {
+			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+			_ = os.Remove(authKeyFile)
+			return "", nil, fmt.Errorf("write onstart script: %w", err)
+		}
+		onStartCmd = "nohup sh /etc/lmx_onstart.sh >/var/log/lmx-onstart.log 2>&1 & "
+	}
+
 	containerName := "lmx-compute-" + o.SessionID
 	// Bootstrap script contains ZERO untrusted inputs:
 	// 1. Exports Docker's PID-1 env (CUDA, conda, PATH, etc.) into /etc/profile.d/lmx-env.sh & /etc/environment so sshd doesn't strip them.
@@ -565,6 +737,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
 		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
 		jupyterCmd +
+		onStartCmd +
 		"exec /usr/sbin/sshd -D -e $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
 	bindPrefix := ""
@@ -597,6 +770,12 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"-v", volName + ":/workspace:rw",
 		"-w", "/workspace",
 		"-p", fmt.Sprintf("%s%d:22", bindPrefix, o.SSHPort),
+	}
+	if onStartFile != "" {
+		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
+	}
+	for k, v := range o.EnvVars {
+		dockerArgs = append(dockerArgs, "-e", k+"="+v)
 	}
 	webURLs = map[string]string{}
 	for _, p := range o.ExposedPorts {
@@ -723,6 +902,7 @@ func stopComputeContainer(containerID, sessionID string) {
 	if sessionID != "" {
 		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".onstart.sh"))
 	}
 }
 
@@ -731,6 +911,16 @@ func handleComputeHost(args cliArgs) error {
 	if key == "" {
 		return missingAPIKey("lmx compute host needs your LocalMaxxing API key.")
 	}
+	firewallOK := checkComputeFirewallActive()
+	if !firewallOK && !hasFlag(args, "allow-unhardened-lan") {
+		return cliError{
+			"firewall_not_configured",
+			"Compute container firewall is not active since last boot. Run `sudo lmx compute setup-firewall` first (or pass --allow-unhardened-lan for local dev only).",
+			nil,
+			nil,
+		}
+	}
+	templatesOnly := hasFlag(args, "templates-only")
 	specs := detectLocalComputeSpecs()
 	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
 	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
@@ -808,6 +998,7 @@ func handleComputeHost(args cliArgs) error {
 
 	var activeSessionID string
 	var activeContainerID string
+	var activeSSHFingerprint string
 	var activeTunnel *computetunnel.Client
 	var activeDiskLimitBytes int64
 	var leaseExpiresAt time.Time
@@ -875,7 +1066,21 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 
-		res, err := sendHeartbeat(map[string]any{"status": "ONLINE"})
+		hbBody := map[string]any{
+			"status":     "ONLINE",
+			"hostChecks": runHostVerificationChecks(specs),
+		}
+		if activeContainerID != "" && activeSessionID != "" && activeSSHFingerprint == "" {
+			if fp := readContainerSSHFingerprintOnce(activeContainerID); fp != "" {
+				activeSSHFingerprint = fp
+				hbBody["sessionUpdate"] = map[string]any{
+					"sessionId":          activeSessionID,
+					"status":             "RUNNING",
+					"sshHostFingerprint": fp,
+				}
+			}
+		}
+		res, err := sendHeartbeat(hbBody)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", err)
 		} else if action := asObject(res["action"]); action != nil {
@@ -892,11 +1097,32 @@ func handleComputeHost(args cliArgs) error {
 						}
 					}
 				}
+				var envVars map[string]string
+				if rawEnv, ok := action["envVars"].(map[string]any); ok {
+					envVars = make(map[string]string, len(rawEnv))
+					for ek, ev := range rawEnv {
+						if vs, ok := ev.(string); ok {
+							envVars[ek] = vs
+						}
+					}
+				}
+				onStartScript := computeStringField(action, "onStartScript")
 				diskReq := specs.DiskGb
 				if d, ok := action["diskGb"].(float64); ok && d > 0 {
 					diskReq = int(d)
 				}
 				if sid != "" && sid != activeSessionID {
+					if templatesOnly && !isApprovedComputeTemplateImage(img) {
+						fmt.Fprintf(os.Stderr, "[start] rejected unapproved custom image %q (--templates-only enabled)\n", img)
+						_, _ = sendHeartbeat(map[string]any{
+							"sessionUpdate": map[string]any{
+								"sessionId":     sid,
+								"status":        "FAILED",
+								"failureReason": "custom_images_disabled_on_host",
+							},
+						})
+						continue
+					}
 					fmt.Printf("[start] provisioning session %s (%s · %dc/%dG RAM/%dG shm)...\n", sid, img, allocCores, allocRAM, allocShm)
 					cid, webURLs, startErr := startComputeContainer(computeStartOpts{
 						SessionID:       sid,
@@ -906,6 +1132,8 @@ func handleComputeHost(args cliArgs) error {
 						AcceleratorType: specs.AcceleratorType,
 						SSHPort:         sshPort,
 						ExposedPorts:    exposed,
+						EnvVars:         envVars,
+						OnStartScript:   onStartScript,
 						PublicHost:      directHost,
 						BindLocalOnly:   relayURL != "",
 						CPUCores:        allocCores,
@@ -977,6 +1205,11 @@ func handleComputeHost(args cliArgs) error {
 						activeContainerID = cid
 						activeDiskLimitBytes = int64(diskReq) * 1024 * 1024 * 1024
 						leaseExpiresAt = time.Now().Add(5 * time.Minute)
+						hostFP := readContainerSSHFingerprint(cid)
+						activeSSHFingerprint = hostFP
+						if hostFP != "" {
+							fmt.Printf("[ssh] host key fingerprint: %s\n", hostFP)
+						}
 						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
 						update := map[string]any{
 							"sessionId":   sid,
@@ -984,6 +1217,9 @@ func handleComputeHost(args cliArgs) error {
 							"containerId": cid,
 							"sshHost":     hostAddr,
 							"sshPort":     pubSSHPort,
+						}
+						if hostFP != "" {
+							update["sshHostFingerprint"] = hostFP
 						}
 						if len(webURLs) > 0 {
 							update["webUrls"] = webURLs
@@ -999,6 +1235,7 @@ func handleComputeHost(args cliArgs) error {
 				stopComputeContainer(cid, sid)
 				activeContainerID = ""
 				activeSessionID = ""
+				activeSSHFingerprint = ""
 				leaseExpiresAt = time.Time{}
 				_, _ = sendHeartbeat(map[string]any{
 					"sessionUpdate": map[string]any{
