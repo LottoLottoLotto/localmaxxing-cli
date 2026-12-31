@@ -1,0 +1,588 @@
+// Package computetunnel implements a WebSocket + yamux TCP reverse-tunnel for
+// LocalMaxxing Compute hosts behind NAT. Hosts open a single outbound WebSocket
+// to lmx-relay (/compute/tunnel); the relay allocates public TCP ports for SSH
+// and web UIs (e.g. JupyterLab) and forwards incoming renter TCP connections
+// over multiplexed yamux streams back to the host's local container ports.
+package computetunnel
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+const (
+	DefaultPortMin    = 30000
+	DefaultPortMax    = 31000
+	MaxPortsPerTunnel = 8
+	MaxActiveTunnels  = 256
+)
+
+// HandshakeResponse is sent by the relay as a single JSON WebSocket text frame
+// right after WebSocket upgrade, before switching the connection to binary yamux.
+type HandshakeResponse struct {
+	PublicHost string      `json:"publicHost"`
+	Ports      map[int]int `json:"ports"` // containerPort -> allocated public TCP port on relay
+	Error      string      `json:"error,omitempty"`
+}
+
+// AuthorizeFunc validates a connecting compute host's credentials.
+// Returning nil allows the tunnel; returning an error rejects with 401/403.
+type AuthorizeFunc func(ctx context.Context, bearerToken, machineID, sessionID string) error
+
+// ServerConfig configures the Compute NAT reverse-tunnel relay server.
+type ServerConfig struct {
+	PublicHost   string
+	BindHost     string // defaults to "0.0.0.0"
+	PortMin      int
+	PortMax      int
+	MaxTunnels   int
+	SiteURL      string // used by default authorizer if Authorize is nil
+	TunnelSecret string // optional static shared secret (for self-hosted / dev)
+	Authorize    AuthorizeFunc
+	Logger       *slog.Logger
+}
+
+// Server accepts outbound host WebSockets on /compute/tunnel and exposes public
+// TCP listeners that forward renter connections to the host over yamux.
+type Server struct {
+	publicHost string
+	bindHost   string
+	portMin    int
+	portMax    int
+	maxTunnels int
+	authorize  AuthorizeFunc
+	logger     *slog.Logger
+
+	mu       sync.Mutex
+	usedPort map[int]bool
+	tunnels  map[*activeTunnel]struct{}
+	closed   bool
+}
+
+type activeTunnel struct {
+	sessionID string
+	machineID string
+	ports     []int
+	listeners []net.Listener
+	ymux      *yamux.Session
+	cancel    context.CancelFunc
+}
+
+// NewServer constructs a Compute NAT reverse-tunnel server.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	pub := strings.TrimSpace(cfg.PublicHost)
+	if pub == "" {
+		return nil, errors.New("computetunnel: PublicHost is required")
+	}
+	pMin := cfg.PortMin
+	if pMin <= 0 {
+		pMin = DefaultPortMin
+	}
+	pMax := cfg.PortMax
+	if pMax <= 0 {
+		pMax = DefaultPortMax
+	}
+	if pMin > pMax || pMin < 1024 || pMax > 65535 {
+		return nil, fmt.Errorf("computetunnel: invalid port range %d-%d", pMin, pMax)
+	}
+	maxT := cfg.MaxTunnels
+	if maxT <= 0 {
+		maxT = MaxActiveTunnels
+	}
+	bind := strings.TrimSpace(cfg.BindHost)
+	if bind == "" {
+		bind = "0.0.0.0"
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	authFn := cfg.Authorize
+	if authFn == nil {
+		authFn = defaultAuthorizer(strings.TrimRight(cfg.SiteURL, "/"), strings.TrimSpace(cfg.TunnelSecret))
+	}
+	return &Server{
+		publicHost: pub,
+		bindHost:   bind,
+		portMin:    pMin,
+		portMax:    pMax,
+		maxTunnels: maxT,
+		authorize:  authFn,
+		logger:     logger,
+		usedPort:   make(map[int]bool),
+		tunnels:    make(map[*activeTunnel]struct{}),
+	}, nil
+}
+
+func defaultAuthorizer(siteURL, tunnelSecret string) AuthorizeFunc {
+	client := &http.Client{Timeout: 10 * time.Second}
+	return func(ctx context.Context, bearerToken, machineID, sessionID string) error {
+		if bearerToken == "" {
+			return errors.New("missing bearer token")
+		}
+		if tunnelSecret != "" && subtle.ConstantTimeCompare([]byte(bearerToken), []byte(tunnelSecret)) == 1 {
+			return nil
+		}
+		if siteURL == "" {
+			return errors.New("unauthorized")
+		}
+		if machineID == "" {
+			return errors.New("missing machine id")
+		}
+		// Verify the caller owns this compute machine on the LocalMaxxing control plane.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+"/api/compute/machines/"+machineID, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("authorize check failed: %w", err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("control plane rejected host (%d)", resp.StatusCode)
+		}
+		return nil
+	}
+}
+
+// ServeHTTP handles GET /compute/tunnel WebSocket upgrades from compute hosts.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	token := ""
+	if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+		token = strings.TrimSpace(authHeader[7:])
+	}
+	machineID := strings.TrimSpace(r.Header.Get("X-LMX-Machine-ID"))
+	sessionID := strings.TrimSpace(r.Header.Get("X-LMX-Session-ID"))
+	ports, err := parsePortsHeader(r.Header.Get("X-LMX-Ports"))
+	if err != nil || len(ports) == 0 {
+		http.Error(w, "invalid X-LMX-Ports header", http.StatusBadRequest)
+		return
+	}
+	if len(ports) > MaxPortsPerTunnel {
+		http.Error(w, fmt.Sprintf("too many ports (max %d)", MaxPortsPerTunnel), http.StatusBadRequest)
+		return
+	}
+
+	if err := s.authorize(r.Context(), token, machineID, sessionID); err != nil {
+		s.logger.Warn("compute tunnel auth rejected", "machineId", machineID, "sessionId", sessionID, "error", err.Error())
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	allocated, listeners, err := s.allocateListeners(ports)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		s.releaseListeners(allocated, listeners)
+		return
+	}
+	ws.SetReadLimit(-1) // yamux handles framing & flow control
+
+	// Send allocated ports before switching the WebSocket to binary yamux mode.
+	hsBytes, _ := json.Marshal(HandshakeResponse{
+		PublicHost: s.publicHost,
+		Ports:      allocated,
+	})
+	hsCtx, hsCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	err = ws.Write(hsCtx, websocket.MessageText, hsBytes)
+	hsCancel()
+	if err != nil {
+		_ = ws.Close(websocket.StatusInternalError, "handshake write failed")
+		s.releaseListeners(allocated, listeners)
+		return
+	}
+
+	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
+	nc := websocket.NetConn(tunnelCtx, ws, websocket.MessageBinary)
+	ymCfg := yamux.DefaultConfig()
+	ymCfg.LogOutput = io.Discard
+	ymCfg.EnableKeepAlive = true
+	ymCfg.KeepAliveInterval = 20 * time.Second
+	ymux, err := yamux.Server(nc, ymCfg)
+	if err != nil {
+		tunnelCancel()
+		_ = nc.Close()
+		s.releaseListeners(allocated, listeners)
+		return
+	}
+
+	allocSlice := make([]int, 0, len(allocated))
+	for _, pubPort := range allocated {
+		allocSlice = append(allocSlice, pubPort)
+	}
+	at := &activeTunnel{
+		sessionID: sessionID,
+		machineID: machineID,
+		ports:     allocSlice,
+		listeners: listeners,
+		ymux:      ymux,
+		cancel:    tunnelCancel,
+	}
+	if !s.registerTunnel(at) {
+		tunnelCancel()
+		_ = ymux.Close()
+		s.releaseListeners(allocated, listeners)
+		return
+	}
+
+	s.logger.Info("compute tunnel opened", "machineId", machineID, "sessionId", sessionID, "ports", allocated)
+
+	var wg sync.WaitGroup
+	for i, cPort := range ports {
+		ln := listeners[i]
+		wg.Add(1)
+		go func(containerPort int, l net.Listener) {
+			defer wg.Done()
+			for {
+				conn, acceptErr := l.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go proxyIntoYamux(ymux, containerPort, conn)
+			}
+		}(cPort, ln)
+	}
+
+	// Block until the host disconnects or the relay shuts down.
+	<-ymux.CloseChan()
+	s.cleanupTunnel(at)
+	wg.Wait()
+	s.logger.Info("compute tunnel closed", "machineId", machineID, "sessionId", sessionID)
+}
+
+func (s *Server) registerTunnel(at *activeTunnel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || len(s.tunnels) >= s.maxTunnels {
+		return false
+	}
+	s.tunnels[at] = struct{}{}
+	return true
+}
+
+func (s *Server) allocateListeners(containerPorts []int) (map[int]int, []net.Listener, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil, errors.New("relay shutting down")
+	}
+	if len(s.tunnels) >= s.maxTunnels {
+		return nil, nil, errors.New("max active compute tunnels reached")
+	}
+	allocated := make(map[int]int, len(containerPorts))
+	listeners := make([]net.Listener, 0, len(containerPorts))
+	rollback := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		for _, pubPort := range allocated {
+			delete(s.usedPort, pubPort)
+		}
+	}
+	for _, cPort := range containerPorts {
+		var ln net.Listener
+		var chosen int
+		for p := s.portMin; p <= s.portMax; p++ {
+			if s.usedPort[p] {
+				continue
+			}
+			l, err := net.Listen("tcp", net.JoinHostPort(s.bindHost, strconv.Itoa(p)))
+			if err != nil {
+				continue
+			}
+			ln = l
+			chosen = p
+			break
+		}
+		if ln == nil {
+			rollback()
+			return nil, nil, errors.New("no free compute tunnel ports available")
+		}
+		s.usedPort[chosen] = true
+		allocated[cPort] = chosen
+		listeners = append(listeners, ln)
+	}
+	return allocated, listeners, nil
+}
+
+func (s *Server) releaseListeners(allocated map[int]int, listeners []net.Listener) {
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+	s.mu.Lock()
+	for _, p := range allocated {
+		delete(s.usedPort, p)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) cleanupTunnel(at *activeTunnel) {
+	at.cancel()
+	for _, ln := range at.listeners {
+		_ = ln.Close()
+	}
+	_ = at.ymux.Close()
+	s.mu.Lock()
+	delete(s.tunnels, at)
+	for _, p := range at.ports {
+		delete(s.usedPort, p)
+	}
+	s.mu.Unlock()
+}
+
+// Close closes all active compute tunnels and releases all TCP listeners.
+func (s *Server) Close() {
+	s.mu.Lock()
+	s.closed = true
+	list := make([]*activeTunnel, 0, len(s.tunnels))
+	for at := range s.tunnels {
+		list = append(list, at)
+	}
+	s.mu.Unlock()
+	for _, at := range list {
+		s.cleanupTunnel(at)
+	}
+}
+
+// ActiveCount returns the number of currently open compute tunnels.
+func (s *Server) ActiveCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.tunnels)
+}
+
+func proxyIntoYamux(ymux *yamux.Session, containerPort int, renterConn net.Conn) {
+	defer renterConn.Close()
+	stream, err := ymux.Open()
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	var hdr [2]byte
+	binary.BigEndian.PutUint16(hdr[:], uint16(containerPort))
+	if _, err := stream.Write(hdr[:]); err != nil {
+		return
+	}
+	pipeConns(renterConn, stream)
+}
+
+// Client is a host-side reverse tunnel for one ComputeSession.
+type Client struct {
+	PublicHost string
+	Ports      map[int]int // containerPort -> public TCP port on relay
+
+	cancel context.CancelFunc
+	ymux   *yamux.Session
+	done   chan struct{}
+}
+
+// DialOptions configures a host-side reverse tunnel connection to lmx-relay.
+type DialOptions struct {
+	RelayURL     string         // e.g. wss://compute.localmaxxing.com/compute/tunnel
+	BearerToken  string         // host's bhk_ API key (or shared tunnel secret)
+	MachineID    string
+	SessionID    string
+	LocalTargets map[int]string // containerPort -> local host addr (e.g. 22 -> "127.0.0.1:22022")
+}
+
+// Dial opens an outbound WebSocket + yamux tunnel to the relay, receives the
+// allocated public ports, and starts forwarding incoming streams to LocalTargets.
+func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
+	if strings.TrimSpace(opts.RelayURL) == "" {
+		return nil, errors.New("computetunnel: RelayURL is required")
+	}
+	if len(opts.LocalTargets) == 0 {
+		return nil, errors.New("computetunnel: LocalTargets is empty")
+	}
+	portStrs := make([]string, 0, len(opts.LocalTargets))
+	for p := range opts.LocalTargets {
+		portStrs = append(portStrs, strconv.Itoa(p))
+	}
+	hdr := http.Header{}
+	if opts.BearerToken != "" {
+		hdr.Set("Authorization", "Bearer "+opts.BearerToken)
+	}
+	if opts.MachineID != "" {
+		hdr.Set("X-LMX-Machine-ID", opts.MachineID)
+	}
+	if opts.SessionID != "" {
+		hdr.Set("X-LMX-Session-ID", opts.SessionID)
+	}
+	hdr.Set("X-LMX-Ports", strings.Join(portStrs, ","))
+
+	ws, resp, err := websocket.Dial(ctx, opts.RelayURL, &websocket.DialOptions{
+		HTTPHeader: hdr,
+	})
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("relay dial failed (HTTP %d): %w", resp.StatusCode, err)
+		}
+		return nil, fmt.Errorf("relay dial failed: %w", err)
+	}
+	ws.SetReadLimit(-1)
+
+	hsCtx, hsCancel := context.WithTimeout(ctx, 10*time.Second)
+	msgType, raw, err := ws.Read(hsCtx)
+	hsCancel()
+	if err != nil {
+		_ = ws.Close(websocket.StatusInternalError, "handshake read failed")
+		return nil, fmt.Errorf("relay handshake read: %w", err)
+	}
+	if msgType != websocket.MessageText {
+		_ = ws.Close(websocket.StatusUnsupportedData, "expected json handshake")
+		return nil, errors.New("unexpected non-text handshake from relay")
+	}
+	var hs HandshakeResponse
+	if err := json.Unmarshal(raw, &hs); err != nil {
+		_ = ws.Close(websocket.StatusInternalError, "bad handshake")
+		return nil, fmt.Errorf("invalid relay handshake json: %w", err)
+	}
+	if hs.Error != "" {
+		_ = ws.Close(websocket.StatusNormalClosure, hs.Error)
+		return nil, errors.New(hs.Error)
+	}
+	if hs.PublicHost == "" || len(hs.Ports) == 0 {
+		_ = ws.Close(websocket.StatusInternalError, "empty handshake")
+		return nil, errors.New("relay returned empty publicHost or ports")
+	}
+
+	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
+	nc := websocket.NetConn(tunnelCtx, ws, websocket.MessageBinary)
+	ymCfg := yamux.DefaultConfig()
+	ymCfg.LogOutput = io.Discard
+	ymCfg.EnableKeepAlive = true
+	ymCfg.KeepAliveInterval = 20 * time.Second
+	ymux, err := yamux.Client(nc, ymCfg)
+	if err != nil {
+		tunnelCancel()
+		_ = nc.Close()
+		return nil, fmt.Errorf("yamux client init: %w", err)
+	}
+
+	targetsCopy := make(map[int]string, len(opts.LocalTargets))
+	for k, v := range opts.LocalTargets {
+		targetsCopy[k] = v
+	}
+
+	c := &Client{
+		PublicHost: hs.PublicHost,
+		Ports:      hs.Ports,
+		cancel:     tunnelCancel,
+		ymux:       ymux,
+		done:       make(chan struct{}),
+	}
+
+	go func() {
+		defer close(c.done)
+		for {
+			stream, err := ymux.Accept()
+			if err != nil {
+				return
+			}
+			go handleHostStream(stream, targetsCopy)
+		}
+	}()
+
+	return c, nil
+}
+
+// Close shuts down the reverse tunnel cleanly.
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.cancel()
+	err := c.ymux.Close()
+	<-c.done
+	return err
+}
+
+// Done is closed when the tunnel disconnects or is closed.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
+
+func handleHostStream(stream net.Conn, targets map[int]string) {
+	defer stream.Close()
+	var hdr [2]byte
+	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+		return
+	}
+	cPort := int(binary.BigEndian.Uint16(hdr[:]))
+	addr, ok := targets[cPort]
+	if !ok {
+		return
+	}
+	local, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer local.Close()
+	pipeConns(local, stream)
+}
+
+func pipeConns(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copyHalf := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
+		}
+	}
+	go copyHalf(a, b)
+	go copyHalf(b, a)
+	wg.Wait()
+}
+
+func parsePortsHeader(raw string) ([]int, error) {
+	seen := map[int]bool{}
+	var out []int
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		p, err := strconv.Atoi(s)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid port %q", s)
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}

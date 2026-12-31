@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LottoLottoLotto/localmaxxing-cli/internal/computetunnel"
 	"github.com/LottoLottoLotto/localmaxxing-cli/internal/relay"
 )
 
@@ -89,8 +90,41 @@ func main() {
 	if err != nil {
 		fail(err.Error())
 	}
+	var computeSrv *computetunnel.Server
+	publicHandler := server.PublicHandler()
+	if computeHost := os.Getenv("LMX_COMPUTE_PUBLIC_HOST"); computeHost != "" {
+		portMin, err := envInt("LMX_COMPUTE_PORT_MIN", computetunnel.DefaultPortMin, 1024)
+		if err != nil {
+			fail(err.Error())
+		}
+		portMax, err := envInt("LMX_COMPUTE_PORT_MAX", computetunnel.DefaultPortMax, portMin)
+		if err != nil {
+			fail(err.Error())
+		}
+		computeSrv, err = computetunnel.NewServer(computetunnel.ServerConfig{
+			PublicHost:   computeHost,
+			BindHost:     envOr("LMX_COMPUTE_BIND_HOST", "0.0.0.0"),
+			PortMin:      portMin,
+			PortMax:      portMax,
+			SiteURL:      siteURL,
+			TunnelSecret: os.Getenv("LMX_COMPUTE_TUNNEL_SECRET"),
+			Logger:       logger,
+		})
+		if err != nil {
+			fail(err.Error())
+		}
+		baseHandler := publicHandler
+		publicHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/compute/tunnel" {
+				computeSrv.ServeHTTP(w, r)
+				return
+			}
+			baseHandler.ServeHTTP(w, r)
+		})
+		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "portMin", portMin, "portMax", portMax)
+	}
 	servers := []*http.Server{
-		{Addr: publicAddr, Handler: server.PublicHandler(), ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10},
+		{Addr: publicAddr, Handler: publicHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10},
 		{Addr: internalAddr, Handler: server.InternalHandler(), ReadHeaderTimeout: 15 * time.Second},
 	}
 	stop := make(chan os.Signal, 1)
@@ -118,6 +152,9 @@ func main() {
 	defer cancel()
 	if err := server.Drain(ctx); err != nil {
 		logger.Warn("drain grace expired with requests in flight")
+	}
+	if computeSrv != nil {
+		computeSrv.Close()
 	}
 	server.Close()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/LottoLottoLotto/localmaxxing-cli/internal/computetunnel"
 )
 
 func handleCompute(sub string, args cliArgs) error {
@@ -481,6 +484,7 @@ type computeStartOpts struct {
 	SSHPort         int
 	ExposedPorts    []int
 	PublicHost      string
+	BindLocalOnly   bool
 	CPUCores        int
 	RAMGb           int
 	ShmGb           int
@@ -556,6 +560,10 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		jupyterCmd +
 		"exec /usr/sbin/sshd -D -e $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
+	bindPrefix := ""
+	if o.BindLocalOnly {
+		bindPrefix = "127.0.0.1:"
+	}
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
@@ -581,7 +589,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
 		"-v", volName + ":/workspace:rw",
 		"-w", "/workspace",
-		"-p", fmt.Sprintf("%d:22", o.SSHPort),
+		"-p", fmt.Sprintf("%s%d:22", bindPrefix, o.SSHPort),
 	}
 	webURLs = map[string]string{}
 	for _, p := range o.ExposedPorts {
@@ -592,7 +600,7 @@ func startComputeContainer(o computeStartOpts) (containerID string, webURLs map[
 		if hostPort > 65000 {
 			continue
 		}
-		dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%d:%d", hostPort, p))
+		dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%s%d:%d", bindPrefix, hostPort, p))
 		pubHost := firstNonEmpty(o.PublicHost, "127.0.0.1")
 		urlStr := fmt.Sprintf("http://%s:%d", pubHost, hostPort)
 		if p == 8888 && jupyterToken != "" {
@@ -701,6 +709,7 @@ func handleComputeHost(args cliArgs) error {
 	}
 	gpus := firstNonEmpty(opt(args, "gpus"), "all")
 	directHost := opt(args, "direct-host")
+	relayURL := firstNonEmpty(opt(args, "relay"), opt(args, "relay-url"))
 	region := opt(args, "region")
 	sshPort := 22022
 	if sp := opt(args, "ssh-port"); sp != "" {
@@ -755,8 +764,15 @@ func handleComputeHost(args cliArgs) error {
 
 	var activeSessionID string
 	var activeContainerID string
+	var activeTunnel *computetunnel.Client
 	var activeDiskLimitBytes int64
 	var leaseExpiresAt time.Time
+	closeActiveTunnel := func() {
+		if activeTunnel != nil {
+			_ = activeTunnel.Close()
+			activeTunnel = nil
+		}
+	}
 
 	hbURL := apiURL(args) + "/api/compute/machines/" + url.PathEscape(machineID) + "/heartbeat"
 	sendHeartbeat := func(body map[string]any) (map[string]any, error) {
@@ -788,6 +804,7 @@ func handleComputeHost(args cliArgs) error {
 		// Enforce local lease TTL if we lose server contact while hosting a container.
 		if activeContainerID != "" && !leaseExpiresAt.IsZero() && time.Now().After(leaseExpiresAt) {
 			fmt.Printf("[lease expired] stopping container %s\n", activeContainerID)
+			closeActiveTunnel()
 			stopComputeContainer(activeContainerID, activeSessionID)
 			activeContainerID = ""
 			activeSessionID = ""
@@ -798,6 +815,7 @@ func handleComputeHost(args cliArgs) error {
 			used := containerWorkspaceBytes(activeContainerID)
 			if used > activeDiskLimitBytes {
 				fmt.Printf("[disk quota exceeded] %d > %d bytes; stopping session %s\n", used, activeDiskLimitBytes, activeSessionID)
+				closeActiveTunnel()
 				stopComputeContainer(activeContainerID, activeSessionID)
 				_, _ = sendHeartbeat(map[string]any{
 					"sessionUpdate": map[string]any{
@@ -845,6 +863,7 @@ func handleComputeHost(args cliArgs) error {
 						SSHPort:         sshPort,
 						ExposedPorts:    exposed,
 						PublicHost:      directHost,
+						BindLocalOnly:   relayURL != "",
 						CPUCores:        allocCores,
 						RAMGb:           allocRAM,
 						ShmGb:           allocShm,
@@ -860,18 +879,67 @@ func handleComputeHost(args cliArgs) error {
 							},
 						})
 					} else {
+						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
+						pubSSHPort := sshPort
+						if relayURL != "" {
+							localTargets := map[int]string{
+								22: fmt.Sprintf("127.0.0.1:%d", sshPort),
+							}
+							for _, p := range exposed {
+								if p == 22 || p < 1024 || p > 60000 || 20000+p > 65000 {
+									continue
+								}
+								localTargets[p] = fmt.Sprintf("127.0.0.1:%d", 20000+p)
+							}
+							dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+							tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
+								RelayURL:     relayURL,
+								BearerToken:  key,
+								MachineID:    machineID,
+								SessionID:    sid,
+								LocalTargets: localTargets,
+							})
+							dialCancel()
+							if tunErr != nil {
+								fmt.Fprintf(os.Stderr, "[tunnel] failed: %v\n", tunErr)
+								stopComputeContainer(cid, sid)
+								_, _ = sendHeartbeat(map[string]any{
+									"sessionUpdate": map[string]any{
+										"sessionId":     sid,
+										"status":        "FAILED",
+										"failureReason": "relay_tunnel_failed: " + tunErr.Error(),
+									},
+								})
+								continue
+							}
+							activeTunnel = tun
+							hostAddr = tun.PublicHost
+							if p22, ok := tun.Ports[22]; ok {
+								pubSSHPort = p22
+							}
+							for k, origURL := range webURLs {
+								if cp, err := strconv.Atoi(k); err == nil {
+									if pubP, ok := tun.Ports[cp]; ok {
+										if u, uErr := url.Parse(origURL); uErr == nil {
+											u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
+											webURLs[k] = u.String()
+										}
+									}
+								}
+							}
+							fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
+						}
 						activeSessionID = sid
 						activeContainerID = cid
 						activeDiskLimitBytes = int64(diskReq) * 1024 * 1024 * 1024
 						leaseExpiresAt = time.Now().Add(5 * time.Minute)
-						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
-						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], sshPort, hostAddr)
+						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
 						update := map[string]any{
 							"sessionId":   sid,
 							"status":      "RUNNING",
 							"containerId": cid,
 							"sshHost":     hostAddr,
-							"sshPort":     sshPort,
+							"sshPort":     pubSSHPort,
 						}
 						if len(webURLs) > 0 {
 							update["webUrls"] = webURLs
@@ -883,6 +951,7 @@ func handleComputeHost(args cliArgs) error {
 				sid := computeStringField(action, "sessionId")
 				cid := firstNonEmpty(computeStringField(action, "containerId"), activeContainerID)
 				fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
+				closeActiveTunnel()
 				stopComputeContainer(cid, sid)
 				activeContainerID = ""
 				activeSessionID = ""
@@ -909,6 +978,7 @@ func handleComputeHost(args cliArgs) error {
 		select {
 		case <-sigCh:
 			fmt.Println("\nShutting down compute host...")
+			closeActiveTunnel()
 			if activeContainerID != "" {
 				stopComputeContainer(activeContainerID, activeSessionID)
 				_, _ = sendHeartbeat(map[string]any{

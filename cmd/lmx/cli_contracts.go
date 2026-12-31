@@ -63,7 +63,7 @@ var extraOptionNames = map[string]bool{
 	"image": true, "template": true, "ssh-key": true, "disk": true, "max-spend": true,
 	"machine": true, "machine-id": true, "price": true, "gpus": true, "direct-host": true,
 	"ssh-port": true, "region": true, "accelerator": true, "online": true, "role": true,
-	"cpu-cores": true, "ram-gb": true, "prepull": true, "prepull-images": true, "ports": true,
+	"cpu-cores": true, "ram-gb": true, "prepull": true, "prepull-images": true, "ports": true, "relay": true, "relay-url": true,
 }
 
 func knownOptionName(name string) bool {
