@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -563,6 +565,32 @@ func readContainerSSHFingerprint(containerID string) string {
 	return ""
 }
 
+func measureOutboundMbps() int {
+	client := &http.Client{Timeout: 5 * time.Second}
+	t0 := time.Now()
+	resp, err := client.Get("https://speed.cloudflare.com/__down?bytes=2000000")
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil || n < 100_000 {
+		return 0
+	}
+	sec := time.Since(t0).Seconds()
+	if sec <= 0 {
+		return 0
+	}
+	mbps := int((float64(n) * 8.0) / (sec * 1_000_000.0))
+	if mbps < 1 {
+		return 1
+	}
+	if mbps > 100000 {
+		return 100000
+	}
+	return mbps
+}
+
 func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	dockerOK := exec.Command("docker", "info").Run() == nil
 	gpuOK := specs.AcceleratorType == "cpu" ||
@@ -579,11 +607,13 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 func handleComputeVerify(args cliArgs) error {
 	specs := detectLocalComputeSpecs()
 	checks := runHostVerificationChecks(specs)
+	downMbps := measureOutboundMbps()
 	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 10
 	out := map[string]any{
-		"passed": passed,
-		"specs":  specs,
-		"checks": checks,
+		"passed":      passed,
+		"specs":       specs,
+		"checks":      checks,
+		"netDownMbps": downMbps,
 	}
 	if hasFlag(args, "json") {
 		printJSON(args, out)
@@ -594,6 +624,9 @@ func handleComputeVerify(args cliArgs) error {
 	fmt.Printf("  Docker Runtime:  dockerReady=%v\n", checks["dockerReady"])
 	fmt.Printf("  Host Firewall:   firewallActive=%v\n", checks["firewallActive"])
 	fmt.Printf("  Free Disk:       %d GB\n", checks["freeDiskGb"])
+	if downMbps > 0 {
+		fmt.Printf("  Download Speed:  %d Mbps\n", downMbps)
+	}
 	if passed {
 		fmt.Println("  Result:          VERIFIED READY")
 		return nil
@@ -1083,7 +1116,10 @@ func handleComputeHost(args cliArgs) error {
 		prepullComputeImages(imgs)
 	}
 
-	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; Ctrl+C to stop)...\n", apiURL(args))
+	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; 15m re-validation; Ctrl+C to stop)...\n", apiURL(args))
+	var lastProbeAt time.Time
+	var cachedChecks map[string]any
+	var cachedNetDownMbps int
 
 	for {
 		// Enforce per-pod lease TTL & workspace disk quota watchdogs.
@@ -1110,8 +1146,19 @@ func handleComputeHost(args cliArgs) error {
 		}
 
 		hbBody := map[string]any{
-			"status":     "ONLINE",
-			"hostChecks": runHostVerificationChecks(specs),
+			"status": "ONLINE",
+		}
+		// Run periodic re-validation probe (firewall, Docker, GPU, disk, download Mbps) on startup and every 15 minutes.
+		if lastProbeAt.IsZero() || time.Since(lastProbeAt) >= 15*time.Minute {
+			cachedChecks = runHostVerificationChecks(specs)
+			if mbps := measureOutboundMbps(); mbps > 0 {
+				cachedNetDownMbps = mbps
+			}
+			lastProbeAt = time.Now()
+			hbBody["hostChecks"] = cachedChecks
+			if cachedNetDownMbps > 0 {
+				hbBody["netDownMbps"] = cachedNetDownMbps
+			}
 		}
 		for sid, pod := range activePods {
 			if pod.sshFingerprint == "" {
