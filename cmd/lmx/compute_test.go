@@ -72,3 +72,64 @@ func TestComputeListAndLaunch(t *testing.T) {
 		t.Fatalf("unexpected parsed blocks: %#v", blocks)
 	}
 }
+
+func TestComputeEnvListPortPickerAndLogs(t *testing.T) {
+	// 1. Repeatable --env preserves commas inside values; single --env A=1,B=2 still splits cleanly.
+	envMulti, err := parseComputeEnvList([]string{"CUDA_VISIBLE_DEVICES=0,1", "HF_TOKEN=hf_abc,def"})
+	if err != nil {
+		t.Fatalf("parseComputeEnvList multi failed: %v", err)
+	}
+	if envMulti["CUDA_VISIBLE_DEVICES"] != "0,1" || envMulti["HF_TOKEN"] != "hf_abc,def" {
+		t.Fatalf("unexpected envMulti: %#v", envMulti)
+	}
+	envSingleCommaVal, err := parseComputeEnvList([]string{"LIST_VAL=a,b,c,OTHER_KEY=42"})
+	if err != nil {
+		t.Fatalf("parseComputeEnvList single failed: %v", err)
+	}
+	if envSingleCommaVal["LIST_VAL"] != "a,b,c" || envSingleCommaVal["OTHER_KEY"] != "42" {
+		t.Fatalf("unexpected envSingleCommaVal: %#v", envSingleCommaVal)
+	}
+
+	// 2. pickFreeHostPort avoids already-reserved ports without collisions.
+	reserved := map[int]bool{}
+	p1, err := pickFreeHostPort(45123, true, reserved)
+	if err != nil {
+		t.Fatalf("pickFreeHostPort 1: %v", err)
+	}
+	p2, err := pickFreeHostPort(45123, true, reserved)
+	if err != nil {
+		t.Fatalf("pickFreeHostPort 2: %v", err)
+	}
+	if p1 == p2 {
+		t.Fatalf("expected distinct ports, both got %d", p1)
+	}
+
+	// 3. SCP remote target parser distinguishes Windows/local paths from <sessionId>:/remote/path.
+	sid, rpath, remote := parseComputeSCPTarget("cs_abc123:/workspace/model.safetensors")
+	if !remote || sid != "cs_abc123" || rpath != "/workspace/model.safetensors" {
+		t.Fatalf("unexpected scp remote parse: sid=%q path=%q remote=%v", sid, rpath, remote)
+	}
+	if _, _, remLocal := parseComputeSCPTarget("./local/dir"); remLocal {
+		t.Fatal("expected ./local/dir to be local")
+	}
+
+	// 4. `lmx compute logs <sessionId>` fetches /api/compute/sessions/<id>/logs.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/compute/sessions/cs_log1/logs" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sessionId": "cs_log1",
+			"status":    "RUNNING",
+			"logs":      "Server listening on 0.0.0.0 port 22.\n",
+		})
+	}))
+	defer srv.Close()
+
+	logArgs := parseArgs([]string{"compute", "logs", "cs_log1", "--api-url", srv.URL, "--api-key", "bhk_test123"})
+	if err := handleCompute("logs", logArgs); err != nil {
+		t.Fatalf("handleCompute logs failed: %v", err)
+	}
+}

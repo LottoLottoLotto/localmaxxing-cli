@@ -156,3 +156,104 @@ func TestComputeTunnelTCPAndHTTPForwarding(t *testing.T) {
 		t.Fatalf("expected 0 active tunnels after close, got %d", srv.ActiveCount())
 	}
 }
+
+func TestComputeTunnelAuthEndpointAndProxyTokenProtection(t *testing.T) {
+	httpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "comfyui-ok")
+	}))
+	defer httpBackend.Close()
+	httpAddr := strings.TrimPrefix(httpBackend.URL, "http://")
+
+	// Mock control plane /api/compute/tunnel-auth verifying owner token + (machineId, sessionId) pair.
+	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/compute/tunnel-auth" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer bhk_valid_owner" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(b), `"machineId":"cm_owner"`) || !strings.Contains(string(b), `"sessionId":"cs_tok"`) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer controlPlane.Close()
+
+	srv, err := NewServer(ServerConfig{
+		PublicHost:  "127.0.0.1",
+		ProxyDomain: "proxy.localmaxxing.com",
+		BindHost:    "127.0.0.1",
+		PortMin:     39130,
+		PortMax:     39150,
+		SiteURL:     controlPlane.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	relayHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := srv.MatchProxyHost(r.Host); ok {
+			srv.ServeProxyHTTP(w, r)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer relayHTTP.Close()
+	wsURL := "ws" + strings.TrimPrefix(relayHTTP.URL, "http")
+
+	// Attacker passing random bearer token or wrong machineId is rejected by /api/compute/tunnel-auth.
+	if _, err := Dial(context.Background(), DialOptions{
+		RelayURL:     wsURL,
+		BearerToken:  "bhk_valid_owner",
+		MachineID:    "cm_wrong",
+		SessionID:    "cs_tok",
+		LocalTargets: map[int]string{8188: httpAddr},
+	}); err == nil {
+		t.Fatal("expected control plane to reject mismatched machineId")
+	}
+
+	// Legitimate owner dials with unguessable ProxyToken.
+	client, err := Dial(context.Background(), DialOptions{
+		RelayURL:     wsURL,
+		BearerToken:  "bhk_valid_owner",
+		MachineID:    "cm_owner",
+		SessionID:    "cs_tok",
+		ProxyToken:   "a1b2c3d4e5f6",
+		LocalTargets: map[int]string{8188: httpAddr},
+	})
+	if err != nil {
+		t.Fatalf("Dial with control plane auth failed: %v", err)
+	}
+	defer client.Close()
+
+	// Bare sessionId subdomain without proxyToken is rejected with 403 Forbidden.
+	bareReq, _ := http.NewRequest("GET", relayHTTP.URL+"/", nil)
+	bareReq.Host = "cs_tok-8188.proxy.localmaxxing.com"
+	bareResp, err := http.DefaultClient.Do(bareReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bareResp.Body.Close()
+	if bareResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without proxy token, got %d", bareResp.StatusCode)
+	}
+
+	// Full token-protected subdomain succeeds.
+	tokReq, _ := http.NewRequest("GET", relayHTTP.URL+"/", nil)
+	tokReq.Host = "cs_tok-a1b2c3d4e5f6-8188.proxy.localmaxxing.com"
+	tokResp, err := http.DefaultClient.Do(tokReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(tokResp.Body)
+	_ = tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK || string(body) != "comfyui-ok" {
+		t.Fatalf("expected 200 comfyui-ok, got %d %q", tokResp.StatusCode, string(body))
+	}
+}

@@ -6,6 +6,7 @@
 package computetunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -74,16 +75,18 @@ type Server struct {
 	authorize   AuthorizeFunc
 	logger      *slog.Logger
 
-	mu        sync.Mutex
-	usedPort  map[int]bool
-	tunnels   map[*activeTunnel]struct{}
-	bySession map[string]*activeTunnel
-	closed    bool
+	mu         sync.Mutex
+	usedPort   map[int]bool
+	tunnels    map[*activeTunnel]struct{}
+	bySession  map[string]*activeTunnel
+	byProxyKey map[string]*activeTunnel
+	closed     bool
 }
 
 type activeTunnel struct {
 	sessionID    string
 	machineID    string
+	proxyToken   string
 	allowedPorts map[int]bool
 	ports        []int
 	listeners    []net.Listener
@@ -136,6 +139,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		usedPort:    make(map[int]bool),
 		tunnels:     make(map[*activeTunnel]struct{}),
 		bySession:   make(map[string]*activeTunnel),
+		byProxyKey:  make(map[string]*activeTunnel),
 	}, nil
 }
 
@@ -151,15 +155,20 @@ func defaultAuthorizer(siteURL, tunnelSecret string) AuthorizeFunc {
 		if siteURL == "" {
 			return errors.New("unauthorized")
 		}
-		if machineID == "" {
-			return errors.New("missing machine id")
+		if machineID == "" || sessionID == "" {
+			return errors.New("missing machine or session id")
 		}
-		// Verify the caller owns this compute machine on the LocalMaxxing control plane.
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+"/api/compute/machines/"+machineID, nil)
+		// Verify via authenticated control-plane endpoint that the caller owns machineID AND sessionID belongs to machineID.
+		payload, _ := json.Marshal(map[string]string{
+			"machineId": machineID,
+			"sessionId": sessionID,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, siteURL+"/api/compute/tunnel-auth", bytes.NewReader(payload))
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
 			return fmt.Errorf("authorize check failed: %w", err)
@@ -186,6 +195,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	machineID := strings.TrimSpace(r.Header.Get("X-LMX-Machine-ID"))
 	sessionID := strings.TrimSpace(r.Header.Get("X-LMX-Session-ID"))
+	proxyToken := strings.ToLower(strings.TrimSpace(r.Header.Get("X-LMX-Proxy-Token")))
 	ports, err := parsePortsHeader(r.Header.Get("X-LMX-Ports"))
 	if err != nil || len(ports) == 0 {
 		http.Error(w, "invalid X-LMX-Ports header", http.StatusBadRequest)
@@ -257,6 +267,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	at := &activeTunnel{
 		sessionID:    sessionID,
 		machineID:    machineID,
+		proxyToken:   proxyToken,
 		allowedPorts: allowedSet,
 		ports:        allocSlice,
 		listeners:    listeners,
@@ -301,10 +312,18 @@ func (s *Server) registerTunnel(at *activeTunnel) bool {
 	if s.closed || len(s.tunnels) >= s.maxTunnels {
 		return false
 	}
-	s.tunnels[at] = struct{}{}
 	if at.sessionID != "" {
-		s.bySession[strings.ToLower(at.sessionID)] = at
+		sid := strings.ToLower(at.sessionID)
+		// Prevent a different machine from overwriting an active session's reverse tunnel.
+		if existing, exists := s.bySession[sid]; exists && existing.machineID != at.machineID {
+			return false
+		}
+		s.bySession[sid] = at
+		if at.proxyToken != "" {
+			s.byProxyKey[sid+"-"+at.proxyToken] = at
+		}
 	}
+	s.tunnels[at] = struct{}{}
 	return true
 }
 
@@ -372,8 +391,14 @@ func (s *Server) cleanupTunnel(at *activeTunnel) {
 	_ = at.ymux.Close()
 	s.mu.Lock()
 	delete(s.tunnels, at)
-	if at.sessionID != "" && s.bySession[strings.ToLower(at.sessionID)] == at {
-		delete(s.bySession, strings.ToLower(at.sessionID))
+	if at.sessionID != "" {
+		sid := strings.ToLower(at.sessionID)
+		if s.bySession[sid] == at {
+			delete(s.bySession, sid)
+		}
+		if at.proxyToken != "" && s.byProxyKey[sid+"-"+at.proxyToken] == at {
+			delete(s.byProxyKey, sid+"-"+at.proxyToken)
+		}
 	}
 	for _, p := range at.ports {
 		delete(s.usedPort, p)
@@ -411,15 +436,26 @@ func (s *Server) MatchProxyHost(hostHeader string) (sessionID string, port int, 
 }
 
 // ServeProxyHTTP reverse-proxies HTTP and WebSocket requests addressed to
-// `https://<sessionId>-<port>.<proxyDomain>` over the session's yamux tunnel.
+// `https://<sessionId>-<proxyToken>-<port>.<proxyDomain>` (or legacy `<sessionId>-<port>.<proxyDomain>`
+// when no proxyToken was configured) over the session's yamux tunnel.
 func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
-	sessionID, port, ok := s.MatchProxyHost(r.Host)
+	subKey, port, ok := s.MatchProxyHost(r.Host)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	s.mu.Lock()
-	at := s.bySession[sessionID]
+	at := s.byProxyKey[subKey]
+	if at == nil {
+		if candidate := s.bySession[subKey]; candidate != nil {
+			if candidate.proxyToken != "" {
+				s.mu.Unlock()
+				http.Error(w, "forbidden: proxy token required in subdomain", http.StatusForbidden)
+				return
+			}
+			at = candidate
+		}
+	}
 	s.mu.Unlock()
 	if at == nil || !at.allowedPorts[port] {
 		http.Error(w, "compute session or port not available", http.StatusBadGateway)
@@ -503,6 +539,7 @@ type DialOptions struct {
 	BearerToken  string         // host's bhk_ API key (or shared tunnel secret)
 	MachineID    string
 	SessionID    string
+	ProxyToken   string         // optional random token requiring <sessionId>-<proxyToken>-<port>.<proxyDomain>
 	LocalTargets map[int]string // containerPort -> local host addr (e.g. 22 -> "127.0.0.1:22022")
 }
 
@@ -528,6 +565,9 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 	}
 	if opts.SessionID != "" {
 		hdr.Set("X-LMX-Session-ID", opts.SessionID)
+	}
+	if opts.ProxyToken != "" {
+		hdr.Set("X-LMX-Proxy-Token", opts.ProxyToken)
 	}
 	hdr.Set("X-LMX-Ports", strings.Join(portStrs, ","))
 
