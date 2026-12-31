@@ -251,6 +251,93 @@ Gathering Information ━━━ 100%
 	if gotTT := loadSavedComputeMachineID("http://127.0.0.1:9999", "tenstorrent"); gotTT != "cm_tt_1" {
 		t.Fatalf("expected cm_tt_1, got %q", gotTT)
 	}
+
+	// 12. Portable volume CLI (`create`, `push`, `download`, `ls`) transfers .tar.gz directly to presigned S3 URLs.
+	var storedArchive []byte
+	var confirmedSha string
+	var volSrv *httptest.Server
+	volSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/compute/volumes":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"volume": map[string]any{"id": "cv_1", "name": "tt-work", "provider": "BYO_S3", "quotaGb": 20},
+			})
+		case r.Method == "POST" && r.URL.Path == "/api/compute/volumes/cv_1/upload":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"volumeId":  "cv_1",
+				"maxBytes":  100 * 1024 * 1024,
+				"uploadUrl": volSrv.URL + "/s3-direct/cv_1.tar.gz",
+			})
+		case r.Method == "PUT" && r.URL.Path == "/s3-direct/cv_1.tar.gz":
+			b, _ := os.ReadFile("/dev/null")
+			_ = b
+			buf := make([]byte, r.ContentLength)
+			n, _ := r.Body.Read(buf)
+			if int64(n) < r.ContentLength {
+				rest := make([]byte, r.ContentLength-int64(n))
+				_, _ = r.Body.Read(rest)
+				buf = append(buf[:n], rest...)
+			}
+			storedArchive = buf
+			w.WriteHeader(http.StatusOK)
+		case r.Method == "PATCH" && r.URL.Path == "/api/compute/volumes/cv_1/upload":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			confirmedSha, _ = body["sha256"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"volume": map[string]any{"id": "cv_1", "sizeBytes": len(storedArchive), "sha256": confirmedSha},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/compute/volumes/cv_1/download":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"volumeId":    "cv_1",
+				"filename":    "tt-work.tar.gz",
+				"sizeBytes":   len(storedArchive),
+				"sha256":      confirmedSha,
+				"downloadUrl": volSrv.URL + "/s3-direct/cv_1.tar.gz",
+			})
+		case r.Method == "GET" && r.URL.Path == "/s3-direct/cv_1.tar.gz":
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(storedArchive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer volSrv.Close()
+
+	createVolArgs := parseArgs([]string{"compute", "volume", "create", "tt-work", "--api-url", volSrv.URL, "--api-key", "bhk_test", "--s3-endpoint", "https://fsn1.your-objectstorage.com", "--s3-bucket", "mybucket", "--s3-key-id", "AKIA", "--s3-secret", "SECRET"})
+	if err := validateOptionNames(createVolArgs); err != nil {
+		t.Fatalf("validateOptionNames volume create failed: %v", err)
+	}
+	if err := handleCompute("volume", createVolArgs); err != nil {
+		t.Fatalf("volume create failed: %v", err)
+	}
+
+	seedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(seedDir, "model_notes.txt"), []byte("tenstorrent blackhole p150 checkpoint"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pushArgs := parseArgs([]string{"compute", "volume", "push", "cv_1", seedDir, "--api-url", volSrv.URL, "--api-key", "bhk_test"})
+	if err := handleCompute("volume", pushArgs); err != nil {
+		t.Fatalf("volume push failed: %v", err)
+	}
+	if len(storedArchive) == 0 || len(confirmedSha) != 64 {
+		t.Fatalf("expected non-empty archive & 64-hex sha256, got len=%d sha=%q", len(storedArchive), confirmedSha)
+	}
+
+	dlOut := filepath.Join(t.TempDir(), "exported.tar.gz")
+	dlArgs := parseArgs([]string{"compute", "volume", "download", "cv_1", dlOut, "--api-url", volSrv.URL, "--api-key", "bhk_test"})
+	if err := handleCompute("volume", dlArgs); err != nil {
+		t.Fatalf("volume download failed: %v", err)
+	}
+	dlBytes, err := os.ReadFile(dlOut)
+	if err != nil || len(dlBytes) != len(storedArchive) {
+		t.Fatalf("downloaded file mismatch: err=%v got=%d want=%d", err, len(dlBytes), len(storedArchive))
+	}
 }
 
 func containsStr(haystack, needle string) bool {

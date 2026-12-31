@@ -394,7 +394,7 @@ func isBooleanOption(key string) bool {
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
 		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
 		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms", "wait",
-		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start":
+		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start", "volume-ro", "no-s3-path-style":
 		return true
 	default:
 		return false
