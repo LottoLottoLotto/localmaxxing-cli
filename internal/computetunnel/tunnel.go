@@ -637,10 +637,23 @@ type DialOptions struct {
 	LocalTargets map[int]string // containerPort -> local host addr (e.g. 22 -> "127.0.0.1:22022")
 }
 
+func normalizeRelayTunnelURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/compute/tunnel"
+	}
+	return u.String()
+}
+
 // Dial opens an outbound WebSocket + yamux tunnel to the relay, receives the
 // allocated public ports, and starts forwarding incoming streams to LocalTargets.
 func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
-	if strings.TrimSpace(opts.RelayURL) == "" {
+	relayTarget := normalizeRelayTunnelURL(opts.RelayURL)
+	if relayTarget == "" {
 		return nil, errors.New("computetunnel: RelayURL is required")
 	}
 	if len(opts.LocalTargets) == 0 {
@@ -665,7 +678,7 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 	}
 	hdr.Set("X-LMX-Ports", strings.Join(portStrs, ","))
 
-	ws, resp, err := websocket.Dial(ctx, opts.RelayURL, &websocket.DialOptions{
+	ws, resp, err := websocket.Dial(ctx, relayTarget, &websocket.DialOptions{
 		HTTPHeader: hdr,
 	})
 	if err != nil {

@@ -205,6 +205,52 @@ Gathering Information ━━━ 100%
 	if modelName != "Tenstorrent Blackhole P150" || perGb != 32 {
 		t.Fatalf("unexpected board mapping: %q %d", modelName, perGb)
 	}
+
+	// 9. Hybrid CUDA + Tenstorrent resource partitioning subtracts pinned Hugetlb pages and prevents RAM/CPU/disk overcommit.
+	meminfoSample := "MemTotal:       94137920 kB\nMemFree:        15880600 kB\nHugetlb:         4194304 kB\n"
+	pageableGb := parsePageableRAMGbFromMeminfo(meminfoSample)
+	if pageableGb != 85 {
+		t.Fatalf("expected 85 GiB pageable RAM (89 - 4 GiB Hugetlb), got %d", pageableGb)
+	}
+	hybridSpecs := detectedHostSpecs{
+		GPUModel:             "NVIDIA GeForce RTX 3090",
+		GPUCount:             1,
+		VRAMGb:               24,
+		AcceleratorType:      "cuda",
+		TotalBoxAccelerators: 2, // 1x RTX 3090 + 1x Blackhole P150
+		CPUCores:             32,
+		RAMGb:                85,
+		DiskGb:               13,
+	}
+	cCores, cRAM, cShm, cDisk := allocatablePodResources(hybridSpecs, 0, 0, 0)
+	if cCores != 14 || cRAM != 37 || cShm != 9 || cDisk != 6 {
+		t.Fatalf("unexpected hybrid per-accelerator slice: cores=%d ram=%d shm=%d disk=%d", cCores, cRAM, cShm, cDisk)
+	}
+	// Sum across both accelerators (2*37 + 4 GiB hugepages = 78 GiB < 89 GiB; 2*6 = 12 GiB < 18 GiB) never overcommits host.
+	if 2*cRAM+4 >= 89 || 2*cDisk >= 18 {
+		t.Fatalf("hybrid split overcommitted host RAM or disk: ram=%d disk=%d", cRAM, cDisk)
+	}
+
+	// 10. Per-accelerator systemd service paths let a hybrid box install both cuda and tenstorrent services side-by-side.
+	cudaSvc, cudaPath, cudaEnv := computeSystemdPaths("cuda")
+	ttSvc, ttPath, ttEnv := computeSystemdPaths("tenstorrent")
+	defSvc, _, _ := computeSystemdPaths("")
+	if cudaSvc == ttSvc || cudaPath == ttPath || cudaEnv == ttEnv || defSvc != "lmx-compute-host.service" {
+		t.Fatalf("unexpected systemd service paths: cuda=%s tt=%s def=%s", cudaSvc, ttSvc, defSvc)
+	}
+
+	// 11. Saving a CUDA machine ID first must never cause a subsequent Tenstorrent daemon on the same box to hijack it.
+	saveComputeMachineID("http://127.0.0.1:9999", "cuda", "cm_cuda_1")
+	if gotTT := loadSavedComputeMachineID("http://127.0.0.1:9999", "tenstorrent"); gotTT != "" {
+		t.Fatalf("expected empty saved ID for first-time tenstorrent host, got %q", gotTT)
+	}
+	saveComputeMachineID("http://127.0.0.1:9999", "tenstorrent", "cm_tt_1")
+	if gotCUDA := loadSavedComputeMachineID("http://127.0.0.1:9999", "cuda"); gotCUDA != "cm_cuda_1" {
+		t.Fatalf("expected cm_cuda_1, got %q", gotCUDA)
+	}
+	if gotTT := loadSavedComputeMachineID("http://127.0.0.1:9999", "tenstorrent"); gotTT != "cm_tt_1" {
+		t.Fatalf("expected cm_tt_1, got %q", gotTT)
+	}
 }
 
 func containsStr(haystack, needle string) bool {

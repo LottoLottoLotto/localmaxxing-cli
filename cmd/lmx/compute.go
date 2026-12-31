@@ -255,6 +255,22 @@ func resolveDefaultComputeSSHKeyPair(pathFlag string, createIfMissing bool) (pri
 	if mkErr := os.MkdirAll(filepath.Dir(managedPriv), 0o700); mkErr != nil {
 		return "", "", fmt.Errorf("create compute ssh key dir: %w", mkErr)
 	}
+	// Serialize concurrent first-run `lmx compute launch` calls from parallel subagents so the second
+	// caller reuses the newly created keypair instead of failing or overwriting it mid-launch.
+	if lockF, lErr := os.OpenFile(managedPriv+".lock", os.O_CREATE|os.O_RDWR, 0o600); lErr == nil {
+		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+			_ = lockF.Close()
+		}()
+	}
+	if pubBytes, readErr := os.ReadFile(managedPriv + ".pub"); readErr == nil {
+		if s := strings.TrimSpace(string(pubBytes)); s != "" {
+			if _, statErr := os.Stat(managedPriv); statErr == nil {
+				return managedPriv, s, nil
+			}
+		}
+	}
 	if out, genErr := exec.Command("ssh-keygen", "-t", "ed25519", "-q", "-N", "", "-C", "lmx-agent", "-f", managedPriv).CombinedOutput(); genErr != nil {
 		return "", "", fmt.Errorf("auto-generate compute ed25519 SSH key: %v (%s)", genErr, strings.TrimSpace(string(out)))
 	}
@@ -709,13 +725,14 @@ func handleComputeStop(args cliArgs) error {
 }
 
 type detectedHostSpecs struct {
-	GPUModel        string
-	GPUCount        int
-	VRAMGb          int
-	AcceleratorType string
-	CPUCores        int
-	RAMGb           int
-	DiskGb          int
+	GPUModel             string
+	GPUCount             int
+	VRAMGb               int
+	AcceleratorType      string
+	TotalBoxAccelerators int
+	CPUCores             int
+	RAMGb                int
+	DiskGb               int
 }
 
 type ttSMIDeviceInfo struct {
@@ -759,15 +776,23 @@ func findTTSMIBinary() string {
 	if p, err := exec.LookPath("tt-smi"); err == nil && p != "" {
 		return p
 	}
-	home, _ := os.UserHomeDir()
-	for _, cand := range []string{
-		filepath.Join(home, ".local", "bin", "tt-smi"),
-		filepath.Join(home, ".tenstorrent-venv", "bin", "tt-smi"),
-		"/usr/local/bin/tt-smi",
-	} {
-		if _, err := os.Stat(cand); err == nil {
-			return cand
+	var homes []string
+	if home, _ := os.UserHomeDir(); home != "" {
+		homes = append(homes, home)
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" && (len(homes) == 0 || homes[0] != u.HomeDir) {
+		homes = append(homes, u.HomeDir)
+	}
+	for _, h := range homes {
+		for _, sub := range []string{".local/bin/tt-smi", ".tenstorrent-venv/bin/tt-smi"} {
+			cand := filepath.Join(h, sub)
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
 		}
+	}
+	if _, err := os.Stat("/usr/local/bin/tt-smi"); err == nil {
+		return "/usr/local/bin/tt-smi"
 	}
 	return ""
 }
@@ -822,6 +847,44 @@ func tenstorrentBoardModelAndGb(boardType string) (model string, vramGbPerAsic i
 	}
 }
 
+func parsePageableRAMGbFromMeminfo(raw string) int {
+	var memTotalKb, hugetlbKb int64
+	for _, line := range strings.Split(raw, "\n") {
+		switch {
+		case strings.HasPrefix(line, "MemTotal:"):
+			if fields := strings.Fields(line); len(fields) >= 2 {
+				memTotalKb, _ = strconv.ParseInt(fields[1], 10, 64)
+			}
+		case strings.HasPrefix(line, "Hugetlb:"):
+			if fields := strings.Fields(line); len(fields) >= 2 {
+				hugetlbKb, _ = strconv.ParseInt(fields[1], 10, 64)
+			}
+		}
+	}
+	if memTotalKb <= 0 {
+		return 16
+	}
+	pageableKb := memTotalKb - hugetlbKb
+	if pageableKb < 1024*1024 {
+		pageableKb = memTotalKb
+	}
+	return max(1, int(pageableKb/(1024*1024)))
+}
+
+func countLocalCUDAGPUs() int {
+	out, err := exec.Command("nvidia-smi", "--query-gpu=name", "--format=csv,noheader").Output()
+	if err != nil || len(out) == 0 {
+		return 0
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
+}
+
 func detectLocalComputeSpecs() detectedHostSpecs {
 	return detectLocalComputeSpecsFor("")
 }
@@ -830,21 +893,23 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 	pref := strings.ToLower(strings.TrimSpace(preferredAccel))
 	freeDisk := int(hostFreeDiskGb())
 	allocDisk := 50
-	if freeDisk > 5 {
-		allocDisk = max(10, freeDisk-5)
+	if freeDisk > 0 {
+		allocDisk = max(5, freeDisk-5)
 	}
+	ttNodes := listTenstorrentDevNodes()
+	cudaCount := countLocalCUDAGPUs()
 	specs := detectedHostSpecs{
-		GPUModel:        "CPU",
-		GPUCount:        1,
-		VRAMGb:          8,
-		AcceleratorType: "cpu",
-		CPUCores:        runtime.NumCPU(),
-		RAMGb:           16,
-		DiskGb:          allocDisk,
+		GPUModel:             "CPU",
+		GPUCount:             1,
+		VRAMGb:               8,
+		AcceleratorType:      "cpu",
+		TotalBoxAccelerators: max(1, cudaCount+len(ttNodes)),
+		CPUCores:             runtime.NumCPU(),
+		RAMGb:                16,
+		DiskGb:               allocDisk,
 	}
 
 	detectTenstorrent := func() bool {
-		ttNodes := listTenstorrentDevNodes()
 		if len(ttNodes) == 0 {
 			return false
 		}
@@ -915,20 +980,13 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 			detectTenstorrent()
 		}
 	}
+	if specs.TotalBoxAccelerators < specs.GPUCount {
+		specs.TotalBoxAccelerators = max(1, specs.GPUCount)
+	}
 
-	// Detect system RAM from /proc/meminfo
+	// Detect pageable system RAM from /proc/meminfo (excluding pinned Hugetlb pages).
 	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(line, "MemTotal:") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if kb, err := strconv.Atoi(fields[1]); err == nil {
-						specs.RAMGb = max(1, kb/(1024*1024))
-					}
-				}
-				break
-			}
-		}
+		specs.RAMGb = parsePageableRAMGbFromMeminfo(string(b))
 	}
 	return specs
 }
@@ -939,23 +997,39 @@ const (
 	computeWorkspaceRoot = "/tmp/lmx-compute-workspaces"
 )
 
-// reserveHostHeadroom leaves RAM and CPU cores for the host OS so a renter OOM or CPU peg
-// never takes down the host machine.
-func allocatablePodResources(specs detectedHostSpecs, overrideCores, overrideRAMGb int) (cores int, ramGb int, shmGb int) {
+// allocatablePodResources reserves host OS headroom and, on hybrid multi-accelerator boxes
+// (e.g. RTX 3090 + Blackhole P150 running dual host daemons), proportionally partitions default
+// CPU cores, pageable RAM, and scratch disk across all present accelerator cards so concurrent
+// rentals never overcommit host RAM or fill the root filesystem.
+func allocatablePodResources(specs detectedHostSpecs, overrideCores, overrideRAMGb, overrideDiskGb int) (cores int, ramGb int, shmGb int, diskGb int) {
+	totalCards := max(1, max(specs.GPUCount, specs.TotalBoxAccelerators))
+	thisCards := max(1, specs.GPUCount)
+
+	reserveCores := max(2, specs.CPUCores/8)
+	poolCores := max(1, specs.CPUCores-reserveCores)
 	if overrideCores > 0 {
 		cores = min(overrideCores, max(1, specs.CPUCores-1))
 	} else {
-		reserveCores := max(2, specs.CPUCores/8)
-		cores = max(1, specs.CPUCores-reserveCores)
+		cores = max(1, (poolCores*thisCards)/totalCards)
 	}
+
+	reserveRAM := max(4, specs.RAMGb/8)
+	poolRAM := max(2, specs.RAMGb-reserveRAM)
 	if overrideRAMGb > 0 {
 		ramGb = min(overrideRAMGb, max(1, specs.RAMGb-2))
 	} else {
-		reserveRAM := max(4, specs.RAMGb/8)
-		ramGb = max(2, specs.RAMGb-reserveRAM)
+		ramGb = max(2, (poolRAM*thisCards)/totalCards)
 	}
+
+	poolDisk := max(5, specs.DiskGb)
+	if overrideDiskGb > 0 {
+		diskGb = max(5, overrideDiskGb)
+	} else {
+		diskGb = max(5, (poolDisk*thisCards)/totalCards)
+	}
+
 	shmGb = max(1, min(16, ramGb/4))
-	return cores, ramGb, shmGb
+	return cores, ramGb, shmGb, diskGb
 }
 
 func ensureComputeNetwork() error {
@@ -975,9 +1049,11 @@ func ensureComputeNetwork() error {
 	return nil
 }
 
+const computeFirewallMarkerVersion = "v2-cgnat"
+
 // handleComputeSetupFirewall installs idempotent iptables rules blocking:
-// 1. FORWARD (DOCKER-USER): all RFC1918 + link-local LAN egress from lmx-compute0 (public internet allowed).
-// 2. INPUT: all new connections from lmx-compute0 to the host machine itself (protects host SSH, emx, etc.).
+// 1. FORWARD (DOCKER-USER): all RFC1918 + link-local + Tailscale CGNAT (100.64.0.0/10) LAN egress from lmx-compute0 (public internet allowed).
+// 2. INPUT: all new connections from lmx-compute0 to the host machine itself (protects host SSH, emx, ttmx, etc.).
 func handleComputeSetupFirewall(_ cliArgs) error {
 	if err := ensureComputeNetwork(); err != nil {
 		return err
@@ -1002,11 +1078,11 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return nil
 	}
 
-	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local LAN egress and outbound SMTP/SMB abuse ports.
+	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local + Tailscale CGNAT (100.64.0.0/10) LAN egress and outbound SMTP/SMB abuse ports.
 	if err := ensureRule("DOCKER-USER", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
 		return err
 	}
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"} {
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"} {
 		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP"); err != nil {
 			return err
 		}
@@ -1026,22 +1102,34 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return err
 	}
 
-	// Record boot-scoped marker in /run (tmpfs, auto-cleared on reboot) so non-root `lmx compute host` can verify firewall state.
-	_ = os.WriteFile("/run/lmx-compute-firewall.ok", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+	// Ensure hugetlbfs roots allow non-root host daemons to create isolated 0700 per-session subdirectories.
+	for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
+		if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
+			_ = os.Chmod(hp, os.ModeSticky|0o777)
+		}
+	}
 
-	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local LAN egress, host INPUT, and outbound SMTP/SMB abuse ports; public internet allowed.\n", computeBridgeIfName)
+	// Record versioned boot-scoped marker in /run (tmpfs, auto-cleared on reboot) so non-root `lmx compute host`
+	// can verify that the latest firewall rule set (including Tailscale 100.64.0.0/10 CGNAT isolation) is active.
+	marker := fmt.Sprintf("%s %s\n", computeFirewallMarkerVersion, time.Now().UTC().Format(time.RFC3339))
+	_ = os.WriteFile("/run/lmx-compute-firewall.ok", []byte(marker), 0o644)
+
+	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local/Tailscale-CGNAT egress, host INPUT, and outbound SMTP/SMB abuse ports; public internet allowed.\n", computeBridgeIfName)
 	return nil
 }
 
 func checkComputeFirewallActive() bool {
 	// Direct iptables check if running with CAP_NET_ADMIN.
 	if exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", "192.168.0.0/16", "-j", "DROP").Run() == nil &&
+		exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", "100.64.0.0/10", "-j", "DROP").Run() == nil &&
 		exec.Command("iptables", "-C", "INPUT", "-i", computeBridgeIfName, "-j", "DROP").Run() == nil {
 		return true
 	}
-	// Boot-scoped marker written by `sudo lmx compute setup-firewall` in /run (cleared automatically on reboot).
-	if _, err := os.Stat("/run/lmx-compute-firewall.ok"); err == nil {
-		return true
+	// Versioned boot-scoped marker written by `sudo lmx compute setup-firewall` in /run (cleared automatically on reboot).
+	if b, err := os.ReadFile("/run/lmx-compute-firewall.ok"); err == nil {
+		if strings.HasPrefix(strings.TrimSpace(string(b)), computeFirewallMarkerVersion) {
+			return true
+		}
 	}
 	return false
 }
@@ -1067,14 +1155,18 @@ func isApprovedComputeTemplateImage(img string) bool {
 	return false
 }
 
-func hostFreeDiskGb() int64 {
+func hostFreeDiskBytes() int64 {
 	var st syscall.Statfs_t
 	for _, p := range []string{"/var/lib/docker", "/"} {
 		if err := syscall.Statfs(p, &st); err == nil && st.Bsize > 0 {
-			return int64(st.Bavail) * int64(st.Bsize) / (1024 * 1024 * 1024)
+			return int64(st.Bavail) * int64(st.Bsize)
 		}
 	}
 	return 0
+}
+
+func hostFreeDiskGb() int64 {
+	return hostFreeDiskBytes() / (1024 * 1024 * 1024)
 }
 
 func readContainerSSHFingerprintOnce(containerID string) string {
@@ -1146,6 +1238,38 @@ func hostHugepagesKb() int64 {
 	return 0
 }
 
+// tenstorrentDevicesInUseOnHost checks whether another local process visible to this user
+// already holds `/dev/tenstorrent/<N>` open (e.g. a running `ttmx` or `vllm` engine), since
+// Tenstorrent Tensix devices do not time-slice concurrent TT-Metal firmware contexts.
+func tenstorrentDevicesInUseOnHost() bool {
+	myPid := strconv.Itoa(os.Getpid())
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, p := range procs {
+		if !p.IsDir() || p.Name() == myPid {
+			continue
+		}
+		if _, err := strconv.Atoi(p.Name()); err != nil {
+			continue
+		}
+		fdDir := filepath.Join("/proc", p.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			if target, lErr := os.Readlink(filepath.Join(fdDir, fd.Name())); lErr == nil {
+				if strings.HasPrefix(target, "/dev/tenstorrent/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	dockerOK := exec.Command("docker", "info").Run() == nil
 	ttHugeOK := specs.AcceleratorType != "tenstorrent" || hostHugepagesKb() >= 1024*1024
@@ -1160,6 +1284,7 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	}
 	if specs.AcceleratorType == "tenstorrent" {
 		res["hugepagesGb"] = hostHugepagesKb() / (1024 * 1024)
+		res["deviceInUseOnHost"] = tenstorrentDevicesInUseOnHost()
 	}
 	return res
 }
@@ -1432,6 +1557,13 @@ func handleComputeUpdateMachine(args cliArgs) error {
 		}
 		patch["maxDurationHours"] = n
 	}
+	if dg := opt(args, "disk-gb"); dg != "" {
+		n, dErr := strconv.Atoi(dg)
+		if dErr != nil || n < 5 || n > 100000 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --disk-gb %q (must be 5-100000)", dg), nil, nil}
+		}
+		patch["diskGb"] = n
+	}
 	if b := opt(args, "blocks"); b != "" {
 		if strings.EqualFold(strings.TrimSpace(b), "none") || strings.EqualFold(strings.TrimSpace(b), "clear") {
 			patch["hourBlocks"] = []map[string]any{}
@@ -1494,16 +1626,31 @@ const (
 	computeSystemdEnvPath     = "/etc/localmaxxing/compute-host.env"
 )
 
+func computeSystemdPaths(accel string) (serviceName string, servicePath string, envPath string) {
+	a := strings.ToLower(strings.TrimSpace(accel))
+	switch a {
+	case "cuda", "tenstorrent", "rocm", "cpu":
+		serviceName = "lmx-compute-host-" + a + ".service"
+		servicePath = "/etc/systemd/system/" + serviceName
+		envPath = "/etc/localmaxxing/compute-host-" + a + ".env"
+		return serviceName, servicePath, envPath
+	default:
+		return "lmx-compute-host.service", computeSystemdServicePath, computeSystemdEnvPath
+	}
+}
+
 type computeServiceUnitConfig struct {
 	BinaryPath string
 	HostUser   string
 	UserHome   string
 	APIURL     string
 	APIKey     string
+	EnvPath    string
 	HostFlags  []string
 }
 
 func buildComputeSystemdUnit(c computeServiceUnitConfig) (unitContent string, envContent string) {
+	envFile := firstNonEmpty(c.EnvPath, computeSystemdEnvPath)
 	execCmd := c.BinaryPath + " compute host"
 	for _, f := range c.HostFlags {
 		if strings.ContainsAny(f, " \t\"'") {
@@ -1531,7 +1678,7 @@ TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target
-`, c.HostUser, c.UserHome, computeSystemdEnvPath, c.BinaryPath, execCmd)
+`, c.HostUser, c.UserHome, envFile, c.BinaryPath, execCmd)
 
 	env := fmt.Sprintf("LMX_API_URL=%s\nLMX_API_KEY=%s\n", c.APIURL, c.APIKey)
 	return unit, env
@@ -1576,7 +1723,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	var hostFlags []string
-	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "runtime", "max-temp", "prepull-images"} {
+	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images"} {
 		if v := opt(args, kv); v != "" {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
@@ -1587,70 +1734,75 @@ func handleComputeInstallService(args cliArgs) error {
 		}
 	}
 
+	svcName, svcPath, envPath := computeSystemdPaths(opt(args, "accelerator"))
 	unitText, envText := buildComputeSystemdUnit(computeServiceUnitConfig{
 		BinaryPath: exePath,
 		HostUser:   targetUser,
 		UserHome:   uInfo.HomeDir,
 		APIURL:     apiURL(args),
 		APIKey:     key,
+		EnvPath:    envPath,
 		HostFlags:  hostFlags,
 	})
 
 	if hasFlag(args, "dry-run") {
 		if hasFlag(args, "json") {
 			printJSON(args, map[string]any{
-				"servicePath": computeSystemdServicePath,
-				"envPath":     computeSystemdEnvPath,
+				"serviceName": svcName,
+				"servicePath": svcPath,
+				"envPath":     envPath,
 				"user":        targetUser,
 				"unit":        unitText,
 			})
 			return nil
 		}
 		fmt.Printf("# %s\n%s\n# %s (0600, API key redacted)\nLMX_API_URL=%s\nLMX_API_KEY=%s...\n",
-			computeSystemdServicePath, unitText, computeSystemdEnvPath, apiURL(args), key[:min(12, len(key))])
+			svcPath, unitText, envPath, apiURL(args), key[:min(12, len(key))])
 		return nil
 	}
 
 	if os.Geteuid() != 0 {
 		return cliError{"root_required", "Installing the systemd service requires root privileges.", []string{"Re-run with: sudo " + exePath + " compute install-service ..."}, nil}
 	}
-	if err := os.MkdirAll(filepath.Dir(computeSystemdEnvPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(envPath), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(computeSystemdEnvPath, []byte(envText), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte(envText), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(computeSystemdServicePath, []byte(unitText), 0o644); err != nil {
+	if err := os.WriteFile(svcPath, []byte(unitText), 0o644); err != nil {
 		return err
 	}
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	enableArgs := []string{"enable", "lmx-compute-host.service"}
+	enableArgs := []string{"enable", svcName}
 	if !hasFlag(args, "no-start") {
-		enableArgs = []string{"enable", "--now", "lmx-compute-host.service"}
+		enableArgs = []string{"enable", "--now", svcName}
 	}
 	if out, err := exec.Command("systemctl", enableArgs...).CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl %s: %v (%s)", strings.Join(enableArgs, " "), err, strings.TrimSpace(string(out)))
 	}
-	fmt.Printf("Installed %s (user=%s, boot firewall enabled).\n", computeSystemdServicePath, targetUser)
+	fmt.Printf("Installed %s (user=%s, boot firewall enabled).\n", svcPath, targetUser)
 	return nil
 }
 
-func handleComputeUninstallService(_ cliArgs) error {
+func handleComputeUninstallService(args cliArgs) error {
 	if os.Geteuid() != 0 {
 		return cliError{"root_required", "Uninstalling the systemd service requires root privileges (run with sudo).", nil, nil}
 	}
-	_ = exec.Command("systemctl", "disable", "--now", "lmx-compute-host.service").Run()
-	_ = os.Remove(computeSystemdServicePath)
-	_ = os.Remove(computeSystemdEnvPath)
+	svcName, svcPath, envPath := computeSystemdPaths(opt(args, "accelerator"))
+	_ = exec.Command("systemctl", "disable", "--now", svcName).Run()
+	_ = os.Remove(svcPath)
+	_ = os.Remove(envPath)
 	_ = exec.Command("systemctl", "daemon-reload").Run()
-	fmt.Println("Removed lmx-compute-host.service and credentials file.")
+	fmt.Printf("Removed %s and credentials file.\n", svcName)
 	return nil
 }
 
-func handleComputeServiceStatus(_ cliArgs) error {
-	cmd := exec.Command("systemctl", "status", "--no-pager", "lmx-compute-host.service")
+func handleComputeServiceStatus(args cliArgs) error {
+	svcName, _, _ := computeSystemdPaths(opt(args, "accelerator"))
+	cmd := exec.Command("systemctl", "status", "--no-pager", svcName)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -1658,12 +1810,17 @@ func handleComputeServiceStatus(_ cliArgs) error {
 
 func handleComputeVerify(args cliArgs) error {
 	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
+	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
+	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
+	overrideDisk, _ := strconv.Atoi(opt(args, "disk-gb"))
+	allocCores, allocRAM, _, allocDisk := allocatablePodResources(specs, overrideCores, overrideRAM, overrideDisk)
 	checks := runHostVerificationChecks(specs)
 	downMbps := measureOutboundMbps()
-	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 10
+	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 5
 	out := map[string]any{
 		"passed":      passed,
 		"specs":       specs,
+		"allocatable": map[string]any{"cpuCores": allocCores, "ramGb": allocRAM, "diskGb": allocDisk},
 		"checks":      checks,
 		"netDownMbps": downMbps,
 	}
@@ -1673,9 +1830,13 @@ func handleComputeVerify(args cliArgs) error {
 	}
 	fmt.Printf("LocalMaxxing Compute Host Verification\n")
 	fmt.Printf("  GPU/Accelerator: %dx %s (%d GB, %s)  [gpuReady=%v]\n", specs.GPUCount, specs.GPUModel, specs.VRAMGb, specs.AcceleratorType, checks["gpuReady"])
+	fmt.Printf("  Pod Allocation:  %d CPU cores · %d GB RAM · %d GB scratch disk (box accelerators: %d)\n", allocCores, allocRAM, allocDisk, specs.TotalBoxAccelerators)
 	fmt.Printf("  Docker Runtime:  dockerReady=%v\n", checks["dockerReady"])
 	fmt.Printf("  Host Firewall:   firewallActive=%v\n", checks["firewallActive"])
 	fmt.Printf("  Free Disk:       %d GB\n", checks["freeDiskGb"])
+	if checks["deviceInUseOnHost"] == true {
+		fmt.Printf("  Note:            /dev/tenstorrent/* is currently held open by a local host process (stop ttmx/vLLM before exclusive TT-Metal rentals)\n")
+	}
 	if downMbps > 0 {
 		fmt.Printf("  Download Speed:  %d Mbps\n", downMbps)
 	}
@@ -1874,10 +2035,14 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 	if err := ensureComputeNetwork(); err != nil {
 		return nil, err
 	}
+	// Always preserve at least 2 GiB of emergency host disk headroom even when the image is already cached.
+	if freeBytes := hostFreeDiskBytes(); freeBytes > 0 && freeBytes < 2*1024*1024*1024 {
+		return nil, fmt.Errorf("insufficient host disk space (< 2 GB free on host filesystem)")
+	}
 	// Skip docker pull when the image is already cached locally (e.g. via --prepull) for ~2s boots.
 	if err := exec.Command("docker", "image", "inspect", o.DockerImage).Run(); err != nil {
 		freeGb := hostFreeDiskGb()
-		minNeeded := int64(max(10, o.DiskGb))
+		minNeeded := int64(max(5, o.DiskGb))
 		if freeGb > 0 && freeGb < minNeeded {
 			return nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
 		}
@@ -2002,6 +2167,9 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		"--label", "lmx.compute.session=" + o.SessionID,
 		"--restart", "no",
 		"--network", computeBridgeName,
+		"--dns", "1.1.1.1",
+		"--dns", "8.8.8.8",
+		"--dns-search", ".",
 		"--security-opt", "no-new-privileges",
 		"--cap-drop", "ALL",
 		"--cap-add", "CHOWN",
@@ -2035,14 +2203,18 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 	for k, v := range o.EnvVars {
 		dockerArgs = append(dockerArgs, "-e", k+"="+v)
 	}
+	accelPortOffset := 0
+	if o.AcceleratorType == "tenstorrent" {
+		accelPortOffset = 50
+	}
 	webURLs := map[string]string{}
 	for _, p := range o.ExposedPorts {
 		if p == 22 || p < 1024 || p > 60000 {
 			continue
 		}
-		preferred := 20000 + p + o.PortSlot*100
+		preferred := 20000 + p + accelPortOffset + o.PortSlot*100
 		if preferred > 65000 {
-			preferred = 32000 + (p % 10000)
+			preferred = 32000 + accelPortOffset + (p % 10000)
 		}
 		hostPort, allocErr := pickFreeHostPort(preferred, o.BindLocalOnly, reservedPorts)
 		if allocErr != nil {
@@ -2057,6 +2229,7 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		}
 		webURLs[strconv.Itoa(p)] = urlStr
 	}
+	var mountedHugeDirs []string
 	if o.AcceleratorType == "cuda" {
 		gpuFlag := o.GPUs
 		if len(o.GPUIndices) > 0 {
@@ -2069,11 +2242,16 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		dockerArgs = append(dockerArgs, "--gpus", gpuFlag)
 	} else if o.AcceleratorType == "tenstorrent" {
 		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, unlimited memlock,
-		// and host 1G/2M hugetlbfs mounts (`/dev/hugepages`, `/dev/hugepages-1G`) for DMA buffers.
+		// and isolated per-session 1G/2M hugetlbfs subdirectories so containers never see or collide with
+		// host or sibling-pod `/dev/hugepages-1G/tenstorrent` DMA buffers and hugepages are 100% freed on stop.
 		dockerArgs = append(dockerArgs, "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1:-1")
 		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
 			if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
-				dockerArgs = append(dockerArgs, "-v", hp+":"+hp+":rw")
+				subDir := filepath.Join(hp, "lmx-ws-"+o.SessionID)
+				if mkErr := os.MkdirAll(subDir, 0o700); mkErr == nil {
+					mountedHugeDirs = append(mountedHugeDirs, subDir)
+					dockerArgs = append(dockerArgs, "-v", subDir+":"+hp+":rw")
+				}
 			}
 		}
 		if len(o.GPUIndices) > 0 {
@@ -2100,6 +2278,9 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		_ = os.Remove(authKeyFile)
 		_ = os.Remove(hostKeyFile)
 		_ = os.Remove(hostKeyFile + ".pub")
+		for _, hd := range mountedHugeDirs {
+			_ = os.RemoveAll(hd)
+		}
 		return nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return &computeStartedPod{
@@ -2134,6 +2315,13 @@ func loadSavedComputeMachineID(baseURL, accel string) string {
 		if id := strings.TrimSpace(m[baseKey+"|"+a]); id != "" {
 			return id
 		}
+		// Only fall back to legacy unqualified `baseKey` if NO accelerator-scoped entry exists yet for this host.
+		for _, other := range []string{"cuda", "tenstorrent", "rocm", "cpu"} {
+			if strings.TrimSpace(m[baseKey+"|"+other]) != "" {
+				return ""
+			}
+		}
+		return strings.TrimSpace(m[baseKey])
 	}
 	if id := strings.TrimSpace(m[baseKey]); id != "" {
 		return id
@@ -2152,6 +2340,13 @@ func saveComputeMachineID(baseURL, accel, machineID string) {
 	}
 	p := computeMachineStatePath()
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	if lockF, lErr := os.OpenFile(p+".lock", os.O_CREATE|os.O_RDWR, 0o600); lErr == nil {
+		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+			_ = lockF.Close()
+		}()
+	}
 	m := map[string]string{}
 	if b, err := os.ReadFile(p); err == nil {
 		_ = json.Unmarshal(b, &m)
@@ -2163,7 +2358,10 @@ func saveComputeMachineID(baseURL, accel, machineID string) {
 	}
 	m[baseKey] = machineID
 	if b, err := json.MarshalIndent(m, "", "  "); err == nil {
-		_ = os.WriteFile(p, b, 0o600)
+		tmp := fmt.Sprintf("%s.tmp.%d", p, os.Getpid())
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, p)
+		}
 	}
 }
 
@@ -2277,9 +2475,16 @@ func prepullComputeImages(images []string) {
 
 func stopComputeContainer(containerID, sessionID string) {
 	if containerID != "" {
+		// Unlink any root-owned hugepage files inside the container's isolated hugetlbfs mount before removal.
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = exec.CommandContext(cleanCtx, "docker", "exec", containerID, "sh", "-c", "rm -rf /dev/hugepages-1G/* /dev/hugepages/* 2>/dev/null || true").Run()
+		cleanCancel()
 		_ = exec.Command("docker", "rm", "-f", containerID).Run()
 	}
 	if sessionID != "" {
+		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
+			_ = os.RemoveAll(filepath.Join(hp, "lmx-ws-"+sessionID))
+		}
 		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".onstart.sh"))
@@ -2319,7 +2524,16 @@ func handleComputeHost(args cliArgs) error {
 	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
 	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
 	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
-	allocCores, allocRAM, allocShm := allocatablePodResources(specs, overrideCores, overrideRAM)
+	overrideDisk, _ := strconv.Atoi(opt(args, "disk-gb"))
+	allocCores, allocRAM, allocShm, allocDisk := allocatablePodResources(specs, overrideCores, overrideRAM, overrideDisk)
+	specs.DiskGb = allocDisk
+	if specs.TotalBoxAccelerators > specs.GPUCount {
+		fmt.Printf("[hybrid-host] partitioning host resources across %d/%d box accelerators: %d CPU cores · %d GB RAM · %d GB scratch disk\n",
+			specs.GPUCount, specs.TotalBoxAccelerators, allocCores, allocRAM, allocDisk)
+	}
+	if specs.AcceleratorType == "tenstorrent" && tenstorrentDevicesInUseOnHost() {
+		fmt.Fprintf(os.Stderr, "[tenstorrent] warning: /dev/tenstorrent/* is currently held open by another local host process (e.g. ttmx/vLLM)\n")
+	}
 	title := firstNonEmpty(opt(args, "title"), fmt.Sprintf("%dx %s (%d GB)", specs.GPUCount, specs.GPUModel, specs.VRAMGb))
 	price := 0.25
 	if p := opt(args, "price"); p != "" {
@@ -2332,6 +2546,9 @@ func handleComputeHost(args cliArgs) error {
 	relayURL := firstNonEmpty(opt(args, "relay"), opt(args, "relay-url"))
 	region := opt(args, "region")
 	sshPort := 22022
+	if specs.AcceleratorType == "tenstorrent" {
+		sshPort = 22122
+	}
 	if sp := opt(args, "ssh-port"); sp != "" {
 		if v, err := strconv.Atoi(sp); err == nil && v > 0 {
 			sshPort = v
@@ -2345,12 +2562,13 @@ func handleComputeHost(args cliArgs) error {
 				raw, _ := json.Marshal(mineRes)
 				var mine struct {
 					Machines []struct {
-						ID string `json:"id"`
+						ID              string `json:"id"`
+						AcceleratorType string `json:"acceleratorType"`
 					} `json:"machines"`
 				}
 				_ = json.Unmarshal(raw, &mine)
 				for _, m := range mine.Machines {
-					if m.ID == savedID {
+					if m.ID == savedID && (m.AcceleratorType == "" || m.AcceleratorType == specs.AcceleratorType) {
 						machineID = savedID
 						break
 					}
@@ -2500,6 +2718,18 @@ func handleComputeHost(args cliArgs) error {
 							"sessionId":     sid,
 							"status":        "FAILED",
 							"failureReason": "disk_quota_exceeded",
+						},
+					})
+					continue
+				}
+				if freeBytes := hostFreeDiskBytes(); freeBytes > 0 && freeBytes < 1536*1024*1024 && used > 256*1024*1024 {
+					fmt.Printf("[host disk emergency] <1.5 GiB free on host filesystem; stopping session %s (%d bytes written)\n", sid, used)
+					teardownPod(sid, pod.containerID)
+					_, _ = sendHeartbeat(map[string]any{
+						"sessionUpdate": map[string]any{
+							"sessionId":     sid,
+							"status":        "FAILED",
+							"failureReason": "host_disk_exhausted",
 						},
 					})
 				}
