@@ -250,6 +250,9 @@ func handleComputeLaunch(args cliArgs) error {
 	if onStart := opt(args, "onstart"); onStart != "" {
 		body["onStartScript"] = onStart
 	}
+	if hasFlag(args, "accept-export-terms") {
+		body["exportControlAttested"] = true
+	}
 
 	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions", key, body)
 	if err != nil {
