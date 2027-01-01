@@ -2355,6 +2355,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"--cap-add", "AUDIT_WRITE",
 		"--pids-limit", "512",
 		"--ulimit", "nofile=65536:65536",
+		// No single file above the disk limit: one fast writer could otherwise pass it before it is noticed.
+		"--ulimit", fmt.Sprintf("fsize=%d", int64(max(1, o.DiskGb))<<30),
 		"--cpus", strconv.Itoa(max(1, o.CPUCores)),
 		"--memory", fmt.Sprintf("%dg", max(1, o.RAMGb)),
 		"--memory-swap", fmt.Sprintf("%dg", max(1, o.RAMGb)),
