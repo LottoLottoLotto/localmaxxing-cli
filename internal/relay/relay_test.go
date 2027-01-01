@@ -448,6 +448,8 @@ func TestAgentConnectionLimits(t *testing.T) {
 			if _, err := e.connect(key, "203.0.113.7", rawAgent("")); err != nil {
 				t.Fatalf("registered agent %s: %v", key[:8], err)
 			}
+			// Just after the answer to the agent.
+			e.waitAdmission(func() bool { return e.srv.handshakes == 0 })
 		}
 		e.waitAgents(2)
 	})

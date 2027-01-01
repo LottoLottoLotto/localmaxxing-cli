@@ -775,6 +775,11 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	admitted.endHandshake()
 	if err != nil {
 		s.log.Info("agent rejected", "remote", ip, "reason", err.Error())
+		// The agent hangs up once it has read why; closing first can lose the message.
+		select {
+		case <-session.CloseChan():
+		case <-time.After(rejectLinger):
+		}
 		return
 	}
 	defer s.unregister(ag)
@@ -798,6 +803,9 @@ func (s *Server) refuseAgentStreams(ag *agent) {
 	s.log.Warn("agent opened an unexpected stream; disconnecting", "agent", ag.id, "owner", ag.ownerID)
 	ag.close()
 }
+
+// rejectLinger is how long a refused agent gets to read the reason.
+const rejectLinger = time.Second
 
 func (s *Server) handshake(ctx context.Context, session *yamux.Session, apiKey string) (*agent, error) {
 	// One deadline for the control stream and the hello together.
