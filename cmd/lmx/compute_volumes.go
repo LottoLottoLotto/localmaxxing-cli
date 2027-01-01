@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/tar"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -224,7 +223,12 @@ func handleComputeVolumeDownload(args cliArgs) error {
 	}
 	hasher := sha256.New()
 	download := openVolumeDownload(context.Background(), meta.DownloadURL, meta.SizeBytes)
+	progress := newTransferProgress("restore")
+	progress.size.Store(meta.SizeBytes)
+	download.progress = progress
+	stopPrinting := printTransfer(args, progress)
 	written, copyErr := io.Copy(io.MultiWriter(f, hasher), download)
+	stopPrinting()
 	_ = download.Close()
 	_ = f.Close()
 	if copyErr != nil {
@@ -250,10 +254,9 @@ func handleComputeVolumeDownload(args cliArgs) error {
 	return nil
 }
 
-// writeDirArchive writes a directory to w as .tar.gz.
+// writeDirArchive writes a directory to w as .tar.
 func writeDirArchive(w io.Writer, srcDir string) error {
-	gz := gzip.NewWriter(w)
-	tw := tar.NewWriter(gz)
+	tw := tar.NewWriter(w)
 
 	walkErr := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
@@ -293,7 +296,41 @@ func writeDirArchive(w io.Writer, srcDir string) error {
 		}
 		return nil
 	})
-	return errors.Join(walkErr, tw.Close(), gz.Close())
+	return errors.Join(walkErr, tw.Close())
+}
+
+func dirBytes(dir string) (total int64) {
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() {
+			if info, err := entry.Info(); err == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+// printTransfer prints the progress of a transfer this process makes, until the returned function is called.
+func printTransfer(args cliArgs, progress *transferProgress) (stop func()) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	printer := transferPrinter{json: hasFlag(args, "json"), printed: time.Now()}
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-ticker.C:
+				report := progress.report(now)
+				printer.print(&report)
+			}
+		}
+	}()
+	return func() { close(done); <-finished }
 }
 
 func handleComputeVolumePush(args cliArgs) error {
@@ -311,13 +348,17 @@ func handleComputeVolumePush(args cliArgs) error {
 		return err
 	}
 
+	progress := newTransferProgress("save")
 	var archive io.Reader
 	var minBytes int64
 	if st.IsDir() {
 		packed, pipe := io.Pipe()
 		defer packed.Close()
 		go func() { pipe.CloseWithError(writeDirArchive(pipe, srcPath)) }()
-		archive = packed
+		progress.rawTotal.Store(dirBytes(srcPath))
+		compressed, _ := gzipReader(&countingReader{packed, &progress.raw})
+		defer compressed.Close()
+		archive = compressed
 	} else {
 		f, oErr := os.Open(srcPath)
 		if oErr != nil {
@@ -325,15 +366,19 @@ func handleComputeVolumePush(args cliArgs) error {
 		}
 		defer f.Close()
 		archive, minBytes = f, st.Size()
+		progress.size.Store(st.Size())
 	}
 
 	uploader := volumeUploader{
 		endpoint:   apiURL(args) + "/api/compute/volumes/" + url.PathEscape(volID) + "/upload",
 		apiKey:     key,
 		stallLimit: volumeStallLimit,
+		progress:   progress,
 		onRetry:    func(err error) { fmt.Fprintf(os.Stderr, "[volume] %v; trying again\n", err) },
 	}
+	stopPrinting := printTransfer(args, progress)
 	stored, err := uploader.upload(context.Background(), archive, minBytes)
+	stopPrinting()
 	if err != nil {
 		return err
 	}
@@ -366,11 +411,22 @@ func handleComputeVolumeSync(args cliArgs) error {
 
 	if hasFlag(args, "wait") && queued.VolumeID != "" {
 		deadline := time.Now().Add(volumeWaitLimit(args))
+		printer := transferPrinter{json: hasFlag(args, "json")}
 		for {
 			if time.Now().After(deadline) {
 				return cliError{"wait_timeout", "the checkpoint is still being saved", []string{"See: lmx compute volume ls", "Wait longer with --wait-timeout SECONDS."}, nil}
 			}
 			time.Sleep(1500 * time.Millisecond)
+			if session, err := fetchJSON("GET", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID), key, nil); err == nil {
+				raw, _ := json.Marshal(session)
+				var out struct {
+					Session struct {
+						Transfer *transferReport `json:"transfer"`
+					} `json:"session"`
+				}
+				_ = json.Unmarshal(raw, &out)
+				printer.print(out.Session.Transfer)
+			}
 			vRes, vErr := fetchJSON("GET", apiURL(args)+"/api/compute/volumes/"+url.PathEscape(queued.VolumeID), key, nil)
 			if vErr != nil {
 				continue

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,6 +55,8 @@ type volumeUploader struct {
 	sessionID string
 	// stallLimit ends the upload when one request kept failing for that long; 0 never does.
 	stallLimit time.Duration
+	// progress, if set, follows the upload.
+	progress *transferProgress
 	// onRetry, if set, hears of every failure that will be tried again.
 	onRetry func(error)
 }
@@ -192,9 +195,18 @@ func (u volumeUploader) uploadParts(ctx context.Context, archive io.Reader, uplo
 			break
 		}
 		if n == 0 {
+			if u.progress != nil {
+				u.progress.size.Store(size)
+			}
 			break
 		}
 		size += int64(n)
+		if u.progress != nil {
+			u.progress.packed.Store(size)
+			if readErr != nil {
+				u.progress.size.Store(size)
+			}
+		}
 		if maxBytes > 0 && size > maxBytes {
 			stop(volumeTooLargeError{
 				atLeast: size,
@@ -242,11 +254,22 @@ func (u volumeUploader) uploadPart(ctx context.Context, uploadID string, number 
 		if err := u.call(ctx, http.MethodPost, "/part", map[string]any{"uploadId": uploadID, "partNumber": number}, &signed); err != nil {
 			return err
 		}
+		sent := &atomic.Int64{}
+		if u.progress != nil {
+			sent = &u.progress.sent
+		}
 		putCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		stalled := time.AfterFunc(volumePartStall, func() { cancel(errors.New("no progress")) })
 		defer stalled.Stop()
-		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, signed.URL, &watchedReader{bytes.NewReader(part), stalled})
+		counted := &watchedReader{Reader: bytes.NewReader(part), timer: stalled, sent: sent}
+		stored := false
+		defer func() {
+			if !stored {
+				sent.Add(-counted.read.Load()) // to be sent again
+			}
+		}()
+		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, signed.URL, counted)
 		if err != nil {
 			return err
 		}
@@ -261,20 +284,26 @@ func (u volumeUploader) uploadPart(ctx context.Context, uploadID string, number 
 		if resp.StatusCode != http.StatusOK || etag == "" {
 			return fmt.Errorf("upload part %d: object storage answered HTTP %d: %s", number, resp.StatusCode, strings.TrimSpace(string(answer)))
 		}
+		stored = true
 		return nil
 	})
 	return etag, err
 }
 
-// watchedReader puts off a timer with every read.
+// watchedReader puts off a timer with every read, and counts.
 type watchedReader struct {
 	io.Reader
 	timer *time.Timer
+	sent  *atomic.Int64
+	read  atomic.Int64
 }
 
 func (w *watchedReader) Read(p []byte) (int, error) {
 	w.timer.Reset(volumePartStall)
-	return w.Reader.Read(p)
+	n, err := w.Reader.Read(p)
+	w.sent.Add(int64(n))
+	w.read.Add(int64(n))
+	return n, err
 }
 
 // withoutURL drops the URL from an HTTP client error: a presigned one is a secret.
@@ -294,6 +323,7 @@ type volumeDownload struct {
 	offset     int64
 	body       io.ReadCloser
 	progressAt time.Time
+	progress   *transferProgress // may be nil
 	retryPause time.Duration
 }
 
@@ -312,6 +342,9 @@ func (d *volumeDownload) Read(p []byte) (int, error) {
 			n, err = d.body.Read(p)
 			if n > 0 {
 				d.offset += int64(n)
+				if d.progress != nil {
+					d.progress.sent.Store(d.offset)
+				}
 				d.progressAt, d.retryPause = time.Now(), time.Second
 				return n, nil
 			}
@@ -394,7 +427,7 @@ func volumeTarArgs(name, image, sessionID, mode string, caps []string, tarArgs .
 	return append(args, tarArgs...)
 }
 
-// workspaceArchive streams a session's /workspace as .tar.gz. Its end is io.EOF only if tar succeeded.
+// workspaceArchive streams a session's /workspace as .tar. Its end is io.EOF only if tar succeeded.
 type workspaceArchive struct {
 	cmd    *exec.Cmd
 	name   string
@@ -406,7 +439,7 @@ type workspaceArchive struct {
 // openWorkspaceArchive starts tar. live is a workspace still in use, where files changing meanwhile are fine.
 func openWorkspaceArchive(image, sessionID string, live bool) (*workspaceArchive, error) {
 	archive := &workspaceArchive{name: "lmx-save-" + sessionID + "-" + randomHex16()[:8], live: live}
-	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "-czf", "-", "-C", "/workspace", ".")...)
+	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "-cf", "-", "-C", "/workspace", ".")...)
 	archive.cmd.Stderr = &archive.stderr
 	var err error
 	if archive.stdout, err = archive.cmd.StdoutPipe(); err != nil {
@@ -432,12 +465,17 @@ func (a *workspaceArchive) Read(p []byte) (int, error) {
 	return n, io.EOF
 }
 
-// Close ends tar, which may still be running.
+// stop makes reads end, from any goroutine.
+func (a *workspaceArchive) stop() {
+	_ = a.stdout.Close()
+	_ = a.cmd.Process.Kill()
+}
+
+// Close ends tar, which may still be running. Nothing may read any more.
 func (a *workspaceArchive) Close() error {
 	if a.cmd.ProcessState == nil {
-		// In this order: docker does not remove a container while output of it waits for a client that is there.
-		_ = a.stdout.Close()
-		_ = a.cmd.Process.Kill()
+		// stop first: docker does not remove a container while output of it waits for a client that is there.
+		a.stop()
 		_ = exec.Command("docker", "rm", "-f", a.name).Run()
 		_ = a.cmd.Wait()
 	}
@@ -449,6 +487,18 @@ func lastBytes(text string, limit int) string {
 	return text[max(0, len(text)-limit):]
 }
 
+// stoppedWorkspaceBytes measures the /workspace of a session whose container does not run.
+func stoppedWorkspaceBytes(image, sessionID string) int64 {
+	out, err := exec.Command("docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--user", "0",
+		"--label", "lmx.compute.helper="+sessionID, "-v", "lmx-ws-"+sessionID+":/workspace:ro", "--entrypoint", "du", image, "-sk", "/workspace").Output()
+	if err != nil {
+		return 0
+	}
+	kib, _, _ := strings.Cut(string(out), "\t")
+	n, _ := strconv.ParseInt(strings.TrimSpace(kib), 10, 64)
+	return n * 1024
+}
+
 // saveWorkspace uploads a session's /workspace to its volume once.
 func saveWorkspace(ctx context.Context, uploader volumeUploader, image string, live bool, minBytes int64) (volumeArchive, error) {
 	archive, err := openWorkspaceArchive(image, uploader.sessionID, live)
@@ -456,9 +506,20 @@ func saveWorkspace(ctx context.Context, uploader volumeUploader, image string, l
 		return volumeArchive{}, err
 	}
 	defer archive.Close()
+	source := io.Reader(archive)
+	if uploader.progress != nil {
+		uploader.progress.restart()
+		source = &countingReader{archive, &uploader.progress.raw}
+	}
+	compressed, done := gzipReader(source)
+	defer func() {
+		archive.stop()
+		_ = compressed.Close()
+		<-done
+	}()
 	// Ends a read that waits for tar.
-	defer context.AfterFunc(ctx, func() { _ = archive.cmd.Process.Kill() })()
-	return uploader.upload(ctx, archive, minBytes)
+	defer context.AfterFunc(ctx, archive.stop)()
+	return uploader.upload(ctx, compressed, minBytes)
 }
 
 // saveEndedWorkspace saves the /workspace of a session that is over, for as long as the site takes it: nobody
@@ -507,7 +568,7 @@ func (t *tarInput) Write(p []byte) (int, error) {
 }
 
 // restoreWorkspace fills a new session's /workspace from its volume.
-func restoreWorkspace(ctx context.Context, image, sessionID string, spec *computeVolumeRestoreSpec) error {
+func restoreWorkspace(ctx context.Context, image, sessionID string, spec *computeVolumeRestoreSpec, progress *transferProgress) error {
 	if spec == nil {
 		return nil
 	}
@@ -532,6 +593,11 @@ func restoreWorkspace(ctx context.Context, image, sessionID string, spec *comput
 		return fmt.Errorf("unpack volume: %w", err)
 	}
 	download := openVolumeDownload(ctx, spec.DownloadURL, spec.SizeBytes)
+	if progress != nil {
+		progress.restart()
+		progress.size.Store(spec.SizeBytes)
+		download.progress = progress
+	}
 	defer download.Close()
 	hash := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(hash, &tarInput{stdin}), download)

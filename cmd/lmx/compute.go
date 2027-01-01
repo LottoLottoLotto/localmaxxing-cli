@@ -321,12 +321,30 @@ func handleComputeStatus(args cliArgs) error {
 			FailureReason string            `json:"failureReason"`
 			BilledSeconds int               `json:"billedSeconds"`
 			ChargedUSD    float64           `json:"chargedUsd"`
+
+			SavingSince         string          `json:"savingSince"`
+			Transfer            *transferReport `json:"transfer"`
+			WorkspaceBytes      int64           `json:"workspaceBytes"`
+			SaveEstimateSeconds *int64          `json:"saveEstimateSeconds"`
+			Volume              *struct {
+				LastSyncError string `json:"lastSyncError"`
+			} `json:"volume"`
 		} `json:"session"`
 	}
 	_ = json.Unmarshal(raw, &out)
 	s := out.Session
 	fmt.Printf("Session:  %s\nStatus:   %s\nImage:    %s\nBilled:   $%.4f (%ds)\n", s.ID, s.Status, s.DockerImage, s.ChargedUSD, s.BilledSeconds)
-	if s.SSHCommand != "" {
+	if s.Transfer != nil {
+		fmt.Printf("Volume:   %s\n", s.Transfer)
+	} else if s.SavingSince != "" {
+		fmt.Printf("Volume:   not saved yet; its host has said nothing about it lately (waiting since %s)\n", s.SavingSince)
+	} else if s.SaveEstimateSeconds != nil {
+		fmt.Printf("Volume:   /workspace holds %.2f GB; saving it takes up to %s on this host (not billed)\n", float64(s.WorkspaceBytes)/1e9, roughDuration(*s.SaveEstimateSeconds))
+	}
+	if s.Volume != nil && s.Volume.LastSyncError != "" {
+		fmt.Printf("          last try: %s\n", s.Volume.LastSyncError)
+	}
+	if s.SSHCommand != "" && s.Status != "STOPPING" {
 		fmt.Printf("SSH:      %s\n", s.SSHCommand)
 	}
 	for port, u := range s.WebURLs {
@@ -343,6 +361,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 	endpoint := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID)
 	deadline := time.Now().Add(timeout)
 	idFlags := resolveSSHIdentityFlags(args)
+	printer := transferPrinter{json: hasFlag(args, "json")}
 
 	for time.Now().Before(deadline) {
 		parsed, err := fetchJSON("GET", endpoint, key, nil)
@@ -355,9 +374,12 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 					SSHPort          int    `json:"sshPort"`
 					SSHHostPublicKey string `json:"sshHostPublicKey"`
 					FailureReason    string `json:"failureReason"`
+
+					Transfer *transferReport `json:"transfer"`
 				} `json:"session"`
 			}
 			_ = json.Unmarshal(raw, &out)
+			printer.print(out.Session.Transfer)
 			switch out.Session.Status {
 			case "FAILED", "STOPPED":
 				reason := firstNonEmpty(out.Session.FailureReason, strings.ToLower(out.Session.Status))
@@ -777,6 +799,7 @@ func handleComputeStop(args cliArgs) error {
 		deadline := time.Now().Add(volumeWaitLimit(args))
 		statusURL := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID)
 		lastSaveError := ""
+		printer := transferPrinter{json: hasFlag(args, "json")}
 		for time.Now().Before(deadline) {
 			sParsed, sErr := fetchJSON("GET", statusURL, key, nil)
 			if sErr == nil {
@@ -785,12 +808,16 @@ func handleComputeStop(args cliArgs) error {
 					Session struct {
 						Status             string `json:"status"`
 						EphemeralWorkspace bool   `json:"ephemeralWorkspace"`
-						Volume             *struct {
+
+						Transfer *transferReport `json:"transfer"`
+
+						Volume *struct {
 							LastSyncError string `json:"lastSyncError"`
 						} `json:"volume"`
 					} `json:"session"`
 				}
 				_ = json.Unmarshal(sRaw, &sOut)
+				printer.print(sOut.Session.Transfer)
 				saveError := ""
 				if sOut.Session.Volume != nil {
 					saveError = sOut.Session.Volume.LastSyncError
@@ -2124,6 +2151,8 @@ type computeStartOpts struct {
 	ShmGb           int
 	DiskGb          int
 	VolumeRestore   *computeVolumeRestoreSpec
+	// Progress follows the restore.
+	Progress *transferProgress
 	// SaveVolumeID is the volume /workspace is saved to when the session ends.
 	SaveVolumeID string
 }
@@ -2169,7 +2198,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		return nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if o.VolumeRestore != nil {
-		if err := restoreWorkspace(ctx, o.DockerImage, o.SessionID, o.VolumeRestore); err != nil {
+		if err := restoreWorkspace(ctx, o.DockerImage, o.SessionID, o.VolumeRestore, o.Progress); err != nil {
 			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 			return nil, err
 		}
@@ -2849,11 +2878,20 @@ func handleComputeHost(args cliArgs) error {
 		endReason string
 		// cancelSave ends the save in progress; nil when there is none.
 		cancelSave context.CancelFunc
+		save       *transferProgress
+		// workspaceBytes is what /workspace held when it was last measured.
+		workspaceBytes int64
 	}
 	// All of this belongs to this goroutine. Pod starts and volume saves take minutes to hours and run in
 	// their own, which hand back what is to be done about the result as an event.
 	activePods := map[string]*activeComputePod{}
-	starting := map[string]context.CancelFunc{}
+	type startingPod struct {
+		cancel  context.CancelFunc
+		restore *transferProgress // nil when there is no volume to restore
+	}
+	starting := map[string]startingPod{}
+	// uploadMbps is the speed of the last save, or before there was one of a probe.
+	uploadMbps, uploadMeasured := 0, false
 	events := make(chan func(), 64)
 	usedSlots := map[int]bool{}
 	allocSlot := func() int {
@@ -2906,6 +2944,14 @@ func handleComputeHost(args cliArgs) error {
 		ctx, cancel := context.WithCancel(context.Background())
 		pod.cancelSave = cancel
 		sid, image, final := pod.sessionID, pod.dockerImage, pod.ended
+		kind := "checkpoint"
+		if final {
+			kind = "save"
+		}
+		progress := newTransferProgress(kind)
+		progress.rawTotal.Store(pod.workspaceBytes)
+		pod.save = progress
+		started := time.Now()
 		reportError := func(err error) {
 			fmt.Fprintf(os.Stderr, "[volume] session %s: %v\n", sid, err)
 			_, _ = sendHeartbeat(map[string]any{"volumeError": map[string]any{"sessionId": sid, "error": lastBytes(err.Error(), 400)}})
@@ -2914,6 +2960,7 @@ func handleComputeHost(args cliArgs) error {
 			endpoint:  apiURL(args) + "/api/compute/volumes/" + url.PathEscape(pod.volumeID) + "/upload",
 			apiKey:    key,
 			sessionID: sid,
+			progress:  progress,
 		}
 		if !final {
 			uploader.stallLimit = volumeStallLimit
@@ -2930,6 +2977,9 @@ func handleComputeHost(args cliArgs) error {
 			var stored volumeArchive
 			var err error
 			if final {
+				if bytes := stoppedWorkspaceBytes(image, sid); bytes > 0 {
+					progress.rawTotal.Store(bytes)
+				}
 				stored, err = saveEndedWorkspace(ctx, uploader, image)
 			} else {
 				stored, err = saveWorkspace(ctx, uploader, image, true, 0)
@@ -2939,8 +2989,12 @@ func handleComputeHost(args cliArgs) error {
 					return
 				}
 				cancel()
-				pod.cancelSave = nil
+				pod.cancelSave, pod.save = nil, nil
 				if err == nil {
+					// A small one says more about latency than about speed.
+					if stored.SizeBytes >= 32_000_000 {
+						uploadMbps, uploadMeasured = megabits(stored.SizeBytes, time.Since(started)), true
+					}
 					fmt.Printf("[volume] saved session %s to %s (%.2f MiB)\n", sid, pod.volumeID, float64(stored.SizeBytes)/(1<<20))
 				} else {
 					reportError(err)
@@ -3030,6 +3084,7 @@ func handleComputeHost(args cliArgs) error {
 			}
 			if pod.diskLimitBytes > 0 {
 				used := containerTotalWritableBytes(pod.containerID)
+				pod.workspaceBytes = containerWorkspaceBytes(pod.containerID)
 				if used > pod.diskLimitBytes {
 					fmt.Printf("[disk quota exceeded] %d > %d bytes (rootfs + /workspace); stopping session %s\n", used, pod.diskLimitBytes, sid)
 					if pod.volumeID != "" {
@@ -3083,6 +3138,9 @@ func handleComputeHost(args cliArgs) error {
 			if mbps := measureOutboundMbps(); mbps > 0 {
 				cachedNetDownMbps = mbps
 			}
+			if !uploadMeasured {
+				uploadMbps = measureUploadMbps()
+			}
 			lastProbeAt = time.Now()
 			hbBody["hostChecks"] = cachedChecks
 			if cachedNetDownMbps > 0 {
@@ -3116,6 +3174,38 @@ func handleComputeHost(args cliArgs) error {
 				}
 			}
 		}
+		if uploadMbps > 0 {
+			hbBody["netUpMbps"] = uploadMbps
+		}
+		transfers := []map[string]any{}
+		report := func(sid string, progress *transferProgress) {
+			if progress == nil {
+				return
+			}
+			now := progress.report(time.Now())
+			transfers = append(transfers, map[string]any{
+				"sessionId": sid, "kind": now.Kind, "doneBytes": now.DoneBytes, "totalBytes": now.TotalBytes,
+				"bytesPerSecond": now.BytesPerSecond, "etaSeconds": now.EtaSeconds,
+			})
+			if time.Since(progress.printed) >= time.Minute {
+				progress.printed = time.Now()
+				fmt.Printf("[volume] session %s: %s\n", sid, now)
+			}
+		}
+		workspaces := map[string]int64{}
+		for sid, pod := range activePods {
+			report(sid, pod.save)
+			if pod.volumeID != "" && pod.workspaceBytes > 0 {
+				workspaces[sid] = pod.workspaceBytes
+			}
+		}
+		for sid, pod := range starting {
+			report(sid, pod.restore)
+		}
+		hbBody["transfers"] = transfers
+		if len(workspaces) > 0 {
+			hbBody["workspaceBytes"] = workspaces
+		}
 		asked := time.Now()
 		res, err := sendHeartbeat(hbBody)
 		var serverDraining bool
@@ -3145,9 +3235,9 @@ func handleComputeHost(args cliArgs) error {
 						teardownPod(sid, pod.containerID)
 					}
 				}
-				for sid, cancel := range starting {
+				for sid, pod := range starting {
 					if !mentioned[sid] {
-						cancel()
+						pod.cancel()
 					}
 				}
 			}
@@ -3165,7 +3255,7 @@ func handleComputeHost(args cliArgs) error {
 						}
 						continue
 					}
-					if starting[sid] != nil || shuttingDown {
+					if _, already := starting[sid]; already || shuttingDown {
 						continue
 					}
 					img := computeStringField(action, "dockerImage")
@@ -3228,7 +3318,11 @@ func handleComputeHost(args cliArgs) error {
 					slot := allocSlot()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
 					startCtx, cancelStart := context.WithCancel(context.Background())
-					starting[sid] = cancelStart
+					var restoring *transferProgress
+					if volRestore != nil {
+						restoring = newTransferProgress("restore")
+					}
+					starting[sid] = startingPod{cancelStart, restoring}
 					go func() {
 						fail := func(reason string) {
 							events <- func() {
@@ -3263,6 +3357,7 @@ func handleComputeHost(args cliArgs) error {
 							DiskGb:          diskReq,
 							VolumeRestore:   volRestore,
 							SaveVolumeID:    saveVolumeID,
+							Progress:        restoring,
 						})
 						if startErr != nil {
 							fail(startErr.Error())
@@ -3378,8 +3473,8 @@ func handleComputeHost(args cliArgs) error {
 					case active && saves && pod.volumeID != "":
 						// Listed again with every heartbeat until the save is done.
 						endPod(pod, "")
-					case starting[sid] != nil:
-						starting[sid]()
+					case starting[sid].cancel != nil:
+						starting[sid].cancel()
 					default:
 						if saves {
 							_, _ = sendHeartbeat(map[string]any{"volumeError": map[string]any{
@@ -3402,7 +3497,7 @@ func handleComputeHost(args cliArgs) error {
 						if asObject(action["saveVolume"]) != nil && pod.volumeID != "" && pod.cancelSave == nil && !pod.ended {
 							startSave(pod)
 						}
-					} else if sid != "" && starting[sid] == nil {
+					} else if sid != "" && starting[sid].cancel == nil {
 						// Server believes session is RUNNING, but container is gone (e.g. host rebooted/restarted).
 						fmt.Printf("[reconcile] reporting orphaned server session %s as FAILED (container missing after restart)\n", sid)
 						_, _ = sendHeartbeat(map[string]any{
@@ -3438,8 +3533,8 @@ func handleComputeHost(args cliArgs) error {
 			}
 			fmt.Println("\nShutting down compute host...")
 			shuttingDown = true
-			for _, cancel := range starting {
-				cancel()
+			for _, pod := range starting {
+				pod.cancel()
 			}
 			for sid, pod := range activePods {
 				if pod.volumeID != "" {
