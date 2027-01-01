@@ -4,6 +4,7 @@ LABEL org.opencontainers.image.source="https://github.com/LottoLottoLotto/localm
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
 COPY tools.sh /tmp/tools.sh
 RUN sh /tmp/tools.sh && rm /tmp/tools.sh
-COPY vllm/start.sh /opt/lmx/start.sh
+ENV LMX_ENGINE=vllm
+COPY serve.sh /opt/lmx/start.sh
 WORKDIR /workspace
 EXPOSE 22 8000

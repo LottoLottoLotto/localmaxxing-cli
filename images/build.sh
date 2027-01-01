@@ -9,12 +9,14 @@ image=$repo:$(cat "$name/TAG")
 docker build --progress plain -f "$name/Dockerfile" --build-arg "PYTORCH=$repo:$(cat pytorch/TAG)" -t "$image" .
 
 run() { docker run --rm --user 0 --entrypoint bash "$image" -lc "$1"; }
-run 'set -e; /usr/sbin/sshd -V 2>&1 | head -1; for c in git curl tmux rsync gcc; do command -v $c >/dev/null; done; ! ls /etc/ssh/ssh_host_* 2>/dev/null; if [ -e /opt/lmx/start.sh ]; then test -x /opt/lmx/start.sh; bash -n /opt/lmx/start.sh; fi'
+run 'set -e; /usr/sbin/sshd -V 2>&1 | head -1; for c in git curl tmux rsync gcc emx; do command -v $c >/dev/null; done; ! ls /etc/ssh/ssh_host_* 2>/dev/null; if [ -e /opt/lmx/start.sh ]; then test -x /opt/lmx/start.sh; bash -n /opt/lmx/start.sh; fi'
 case $name in
   pytorch) run 'set -e; jupyter lab --version; python -c "import torch, transformers, datasets; print(torch.__version__, torch.version.cuda, transformers.__version__)"' ;;
   comfyui) run 'set -e; cd /opt/ComfyUI; timeout 180 python main.py --cpu --quick-test-for-ci --base-directory /tmp/c 2>&1 | tail -3' ;;
   llama-cpp) run 'llama-server --version 2>&1 | grep version' ;;
   vllm) run 'python3 -c "import vllm; print(vllm.__version__)"; command -v vllm' ;;
+  sglang) run '~/.local/share/emx/venvs/sglang/bin/python -c "import sglang, torch; print(sglang.__version__, torch.__version__)"; emx engine list | grep sglang' ;;
+  strata) run '/opt/strata/terminal/bin/strata --help 2>&1 | head -2; test -x /opt/lmx/start.sh' ;;
   unsloth) run 'set -e; jupyter lab --version; python -c "import importlib.metadata as m; print(m.version(\"unsloth\"), m.version(\"torch\"))"' ;;
 esac
 echo "$image"

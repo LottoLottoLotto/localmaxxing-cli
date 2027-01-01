@@ -2111,36 +2111,38 @@ func pickFreeHostPort(preferred int, bindLocalOnly bool, reserved map[int]bool) 
 }
 
 func containerWorkspaceBytes(containerID string) int64 {
-	if containerID == "" {
-		return 0
-	}
-	out, err := exec.Command("docker", "exec", containerID, "du", "-sb", "/workspace").Output()
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(out))
-	if len(fields) == 0 {
-		return 0
-	}
-	n, _ := strconv.ParseInt(fields[0], 10, 64)
-	return n
+	return containerDirBytes(containerID, "/workspace")
 }
 
-// containerTotalWritableBytes sums BOTH `/workspace` volume usage AND the container's `overlay2`
-// writable rootfs upperdir (`SizeRw`) so writes to `/var/tmp` or `/root` cannot bypass the disk quota.
+func containerDirBytes(containerID string, dirs ...string) int64 {
+	if containerID == "" || len(dirs) == 0 {
+		return 0
+	}
+	// Files that come and go meanwhile make du fail; what it counted still stands.
+	out, _ := exec.Command("docker", append([]string{"exec", containerID, "du", "-sb"}, dirs...)...).Output()
+	var total int64
+	for line := range strings.Lines(string(out)) {
+		size, _, _ := strings.Cut(line, "\t")
+		n, _ := strconv.ParseInt(size, 10, 64)
+		total += n
+	}
+	return total
+}
+
+// containerTotalWritableBytes sums all a pod can write to: its volumes (/workspace, and those an image declares with
+// VOLUME, which docker makes unasked) and the container's own layer (`SizeRw`).
 func containerTotalWritableBytes(containerID string) int64 {
 	if containerID == "" {
 		return 0
 	}
-	wsBytes := containerWorkspaceBytes(containerID)
-	var rootfsBytes int64
-	if out, err := exec.Command("docker", "inspect", "--size", "--format", "{{if .SizeRw}}{{.SizeRw}}{{else}}0{{end}}", containerID).Output(); err == nil {
-		rootfsBytes, _ = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	out, err := exec.Command("docker", "inspect", "--size", "--format",
+		`{{if .SizeRw}}{{.SizeRw}}{{else}}0{{end}}{{range .Mounts}}{{if eq .Type "volume"}}{{"\n"}}{{.Destination}}{{end}}{{end}}`, containerID).Output()
+	if err != nil {
+		return 0
 	}
-	if rootfsBytes < 0 {
-		rootfsBytes = 0
-	}
-	return wsBytes + rootfsBytes
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	layer, _ := strconv.ParseInt(lines[0], 10, 64)
+	return max(layer, 0) + containerDirBytes(containerID, lines[1:]...)
 }
 
 // containerExitReason says why a pod's container no longer runs; empty while it does, or while docker cannot tell.
@@ -2795,7 +2797,8 @@ func stopComputeContainer(containerID, sessionID string) {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = exec.CommandContext(cleanCtx, "docker", "exec", containerID, "sh", "-c", "rm -rf /dev/hugepages-1G/* /dev/hugepages/* 2>/dev/null || true").Run()
 		cleanCancel()
-		_ = exec.Command("docker", "rm", "-f", containerID).Run()
+		// With the volumes its image declares; /workspace has a name and stays.
+		_ = exec.Command("docker", "rm", "-f", "-v", containerID).Run()
 	}
 	if sessionID != "" {
 		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
