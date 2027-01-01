@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Builds and checks one pod image: images/build.sh <name>. Prints nothing but errors and what it checked.
+# Builds and checks one pod image: images/build.sh <name>.
 # The checks run without a GPU. A tag is never pushed twice (see .github/workflows/pod-images.yml): raise -rN.
 set -euo pipefail
 cd "$(dirname "$0")"
 name=$1
 repo=ghcr.io/lottolottolotto/localmaxxing-compute
 image=$repo:$(cat "$name/TAG")
-docker build -q -f "$name/Dockerfile" --build-arg "PYTORCH=$repo:$(cat pytorch/TAG)" -t "$image" . >/dev/null
+docker build --progress plain -f "$name/Dockerfile" --build-arg "PYTORCH=$repo:$(cat pytorch/TAG)" -t "$image" .
 
 run() { docker run --rm --user 0 --entrypoint bash "$image" -lc "$1"; }
 run 'set -e; /usr/sbin/sshd -V 2>&1 | head -1; for c in git curl tmux rsync gcc; do command -v $c >/dev/null; done; ! ls /etc/ssh/ssh_host_* 2>/dev/null; if [ -e /opt/lmx/start.sh ]; then test -x /opt/lmx/start.sh; bash -n /opt/lmx/start.sh; fi'

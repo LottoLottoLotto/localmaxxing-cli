@@ -13,16 +13,18 @@ permissions:
   packages: write
 
 jobs:
-  pytorch:
-    uses: ./.github/workflows/pod-image.yml
-    with: { name: pytorch }
-    secrets: inherit
-  rest:
-    needs: pytorch
+  base:
     strategy:
       fail-fast: false
       matrix:
-        name: [comfyui, llama-cpp, vllm, unsloth]
+        name: [pytorch, llama-cpp, vllm, unsloth]
     uses: ./.github/workflows/pod-image.yml
     with: { name: "${{ matrix.name }}" }
+    secrets: inherit
+  # Built on the pytorch image.
+  comfyui:
+    needs: base
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/pod-image.yml
+    with: { name: comfyui }
     secrets: inherit
