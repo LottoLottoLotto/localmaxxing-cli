@@ -117,7 +117,7 @@ func TestNoRawPortsNeedsTheOtherWayIn(t *testing.T) {
 
 // Behind a reverse proxy every connection comes from the proxy: the limit must count hosts, not the proxy.
 func TestPerIPLimitCountsTheHostsBehindAProxy(t *testing.T) {
-	_, relayURL := startRelay(t, func(cfg *ServerConfig) {
+	srv, relayURL := startRelay(t, func(cfg *ServerConfig) {
 		cfg.MaxTunnelsPerIP = 1
 		cfg.ClientIP = func(r *http.Request) string { return strings.TrimPrefix(r.Header.Get("X-LMX-Machine-ID"), "ip-") }
 	})
@@ -133,6 +133,15 @@ func TestPerIPLimitCountsTheHostsBehindAProxy(t *testing.T) {
 	}
 	if err := dial(t.Context(), "203.0.113.2", "s2"); err != nil {
 		t.Errorf("another host was refused: %v", err)
+	}
+	// A tunnel counts once the relay has registered it, just after it answered the host.
+	registered := func() int {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.perIP)
+	}
+	for deadline := time.Now().Add(5 * time.Second); registered() < 2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
 	}
 	if err := dial(t.Context(), "203.0.113.1", "s3"); err == nil {
 		t.Error("the same host got past its limit")
