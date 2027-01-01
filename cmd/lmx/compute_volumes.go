@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -371,6 +372,14 @@ func syncPortableVolumeToS3(dockerImage, dockerVolName string, spec *computeVolu
 	return sizeBytes, shaHex, nil
 }
 
+// volumeUploadClient speaks HTTP/1.1 only. Over HTTP/2 Hetzner Object Storage takes 64 KiB per round trip,
+// which is 0.4 MB/s from another continent.
+var volumeUploadClient = &http.Client{Transport: &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	TLSHandshakeTimeout: 10 * time.Second,
+	TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
+}}
+
 func uploadFileToPresignedS3(filePath string, sizeBytes int64, uploadURL string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -387,7 +396,7 @@ func uploadFileToPresignedS3(filePath string, sizeBytes int64, uploadURL string)
 	req.ContentLength = sizeBytes
 	req.Header.Set("Content-Type", "application/gzip")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := volumeUploadClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("upload volume to S3: %w", err)
 	}
