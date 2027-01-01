@@ -460,22 +460,12 @@ func handleComputeLaunch(args cliArgs) error {
 			body["exposedPorts"] = ports
 		}
 	}
-	if envEntries := args.repeated["env"]; len(envEntries) > 0 {
-		envMap, err := parseComputeEnvList(envEntries)
-		if err != nil {
-			return cliError{"invalid_argument", err.Error(), nil, nil}
-		}
-		if len(envMap) > 0 {
-			body["envVars"] = envMap
-		}
-	} else if envOpt := opt(args, "env"); envOpt != "" {
-		envMap, err := parseComputeEnvList([]string{envOpt})
-		if err != nil {
-			return cliError{"invalid_argument", err.Error(), nil, nil}
-		}
-		if len(envMap) > 0 {
-			body["envVars"] = envMap
-		}
+	envVars, err := launchEnvVars(args)
+	if err != nil {
+		return cliError{"invalid_argument", err.Error(), []string{"--env KEY=VALUE, --env KEY (its value in your environment) or --env-file PATH"}, nil}
+	}
+	if len(envVars) > 0 {
+		body["envVars"] = envVars
 	}
 	if onStart := opt(args, "onstart"); onStart != "" {
 		body["onStartScript"] = onStart
@@ -1982,6 +1972,40 @@ func handleComputeVerify(args cliArgs) error {
 
 var envSplitBoundaryRe = regexp.MustCompile(`,\s*([A-Z_][A-Z0-9_]{0,63}=)`)
 
+// launchEnvVars collects --env-file and --env, the latter winning. Errors name no values: they may be tokens.
+func launchEnvVars(args cliArgs) (map[string]string, error) {
+	vars := map[string]string{}
+	for _, path := range args.repeated["env-file"] {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		for number, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			key, value, ok := strings.Cut(line, "=")
+			key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+			if !ok || !envNameRe.MatchString(key) {
+				return nil, fmt.Errorf("%s:%d is not KEY=VALUE", path, number+1)
+			}
+			if n := len(value); n >= 2 && (value[0] == '"' || value[0] == '\'') && value[n-1] == value[0] {
+				value = value[1 : n-1]
+			}
+			vars[key] = value
+		}
+	}
+	fromFlags, err := parseComputeEnvList(args.repeated["env"])
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(vars, fromFlags)
+	return vars, nil
+}
+
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // parseComputeEnvList parses repeatable `--env KEY=VALUE` flags while preserving commas inside values
 // (and remaining backward-compatible with `--env A=1,B=2` when a comma precedes another UPPER_SNAKE_KEY=).
 func parseComputeEnvList(entries []string) (map[string]string, error) {
@@ -1998,15 +2022,20 @@ func parseComputeEnvList(entries []string) (map[string]string, error) {
 		normalized = entries
 	}
 	out := map[string]string{}
-	for _, part := range normalized {
+	for number, part := range normalized {
 		s := strings.TrimSpace(part)
 		if s == "" {
 			continue
 		}
 		k, v, ok := strings.Cut(s, "=")
 		k = strings.TrimSpace(k)
-		if !ok || k == "" {
-			return nil, fmt.Errorf("invalid --env entry %q (expected KEY=VALUE)", s)
+		if !envNameRe.MatchString(k) {
+			return nil, fmt.Errorf("--env number %d has no name before its value", number+1)
+		}
+		if !ok {
+			if v, ok = os.LookupEnv(k); !ok {
+				return nil, fmt.Errorf("--env number %d names a variable that is not set here", number+1)
+			}
 		}
 		if blocked[k] {
 			return nil, fmt.Errorf("env var %q cannot be overridden", k)
@@ -2014,10 +2043,6 @@ func parseComputeEnvList(entries []string) (map[string]string, error) {
 		out[k] = v
 	}
 	return out, nil
-}
-
-func parseComputeEnvVars(raw string) (map[string]string, error) {
-	return parseComputeEnvList([]string{raw})
 }
 
 func collectContainerLogsTail(containerID string) string {
@@ -2187,6 +2212,25 @@ type computeStartedPod struct {
 	HostPorts          map[int]int
 	SSHHostFingerprint string
 	SSHHostPublicKey   string
+}
+
+// writePodEnvFile holds a pod's variables for docker to read. Arguments can be read by every program of the host,
+// and docker's own environment must not hold what a renter chose (DOCKER_HOST).
+func writePodEnvFile(sessionID string, vars map[string]string) (string, error) {
+	var lines strings.Builder
+	for key, value := range vars {
+		// docker takes one variable a line, and a bare name from its own environment.
+		if !envNameRe.MatchString(key) || strings.ContainsAny(value, "\r\n\x00") {
+			return "", fmt.Errorf("environment variable %q cannot be passed to the pod", key)
+		}
+		fmt.Fprintf(&lines, "%s=%s\n", key, value)
+	}
+	path := filepath.Join(computeWorkspaceRoot, sessionID+".env")
+	_ = os.Remove(path)
+	if err := os.WriteFile(path, []byte(lines.String()), 0o600); err != nil {
+		return "", fmt.Errorf("write pod environment: %w", err)
+	}
+	return path, nil
 }
 
 func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeStartedPod, error) {
@@ -2374,8 +2418,14 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
 	}
-	for k, v := range o.EnvVars {
-		dockerArgs = append(dockerArgs, "-e", k+"="+v)
+	if len(o.EnvVars) > 0 {
+		envFile, err := writePodEnvFile(o.SessionID, o.EnvVars)
+		if err != nil {
+			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+			return nil, err
+		}
+		defer os.Remove(envFile)
+		dockerArgs = append(dockerArgs, "--env-file", envFile)
 	}
 	accelPortOffset := 0
 	if o.AcceleratorType == "tenstorrent" {
@@ -2754,6 +2804,7 @@ func stopComputeContainer(containerID, sessionID string) {
 		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".onstart.sh"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".env"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519.pub"))
 	}
