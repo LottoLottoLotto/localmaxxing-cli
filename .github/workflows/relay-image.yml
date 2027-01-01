@@ -9,6 +9,7 @@ on:
     paths:
       - "cmd/lmx-relay/**"
       - "internal/relay/**"
+      - "internal/computetunnel/**"
       - "internal/relayproto/**"
       - "go.mod"
       - "go.sum"
