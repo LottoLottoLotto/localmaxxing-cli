@@ -414,6 +414,8 @@ func volumeTarArgs(name, image, sessionID, mode string, caps []string, tarArgs .
 	args := []string{
 		"run", "--rm", "-i", "--name", name,
 		"--label", "lmx.compute.helper=" + sessionID,
+		// Docker otherwise keeps a copy of all output on disk, several times its size when it is binary.
+		"--log-driver", "none",
 		"--network", "none",
 		"--security-opt", "no-new-privileges",
 		"--cap-drop", "ALL",

@@ -1860,7 +1860,7 @@ func handleComputeInstallService(args cliArgs) error {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
 	}
-	for _, fl := range []string{"prepull", "templates-only", "whole-machine"} {
+	for _, fl := range []string{"prepull", "no-prepull", "templates-only", "whole-machine"} {
 		if hasFlag(args, fl) {
 			hostFlags = append(hostFlags, "--"+fl)
 		}
@@ -2034,14 +2034,14 @@ func collectContainerLogsTail(containerID string) string {
 			buf.WriteString(s)
 		}
 	}
-	if out, err := exec.Command("docker", "exec", containerID, "sh", "-c", "[ -s /var/log/lmx-onstart.log ] && tail -n 40 /var/log/lmx-onstart.log").Output(); err == nil && len(out) > 0 {
+	if out, err := exec.Command("docker", "exec", containerID, "sh", "-c", "for f in /var/log/lmx-start.log /var/log/lmx-onstart.log; do [ -s $f ] && tail -n 40 $f; done; true").Output(); err == nil && len(out) > 0 {
 		s := strings.TrimSpace(string(out))
 		if len(s) > 4000 {
 			s = s[len(s)-4000:]
 		}
 		if s != "" {
 			if buf.Len() > 0 {
-				buf.WriteString("\n--- /var/log/lmx-onstart.log ---\n")
+				buf.WriteString("\n--- start scripts ---\n")
 			}
 			buf.WriteString(s)
 		}
@@ -2117,6 +2117,30 @@ func containerTotalWritableBytes(containerID string) int64 {
 	}
 	return wsBytes + rootfsBytes
 }
+
+// containerExitReason says why a pod's container no longer runs; empty while it does, or while docker cannot tell.
+func containerExitReason(containerID string) string {
+	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", containerID).CombinedOutput()
+	if err != nil {
+		if strings.Contains(strings.ToLower(string(out)), "no such object") {
+			return "container_removed"
+		}
+		return ""
+	}
+	var status string
+	var exitCode int
+	var oomKilled bool
+	if _, err := fmt.Sscan(string(out), &status, &exitCode, &oomKilled); err != nil || (status != "exited" && status != "dead") {
+		return ""
+	}
+	if oomKilled && exitCode != 0 {
+		return "container_out_of_memory"
+	}
+	return fmt.Sprintf("container_exited (code %d)", exitCode)
+}
+
+// diskRushBytes is how much the host's free space may fall before the pods' disk limits are checked early.
+const diskRushBytes = 1 << 30
 
 func validateComputeRuntime(rt string) (normalized string, isolationTier string, err error) {
 	s := strings.TrimSpace(rt)
@@ -2267,7 +2291,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	// 2. Sets /workspace as the default directory on interactive SSH login.
 	// 3. Installs openssh-server only if missing (pre-baked images skip apt and boot in ~2s).
 	// 4. Starts JupyterLab on :8888 in background if installed and port 8888 is exposed.
-	// 5. Starts pubkey-only sshd reading the read-only mounted authorized_keys file.
+	// 5. Starts what the image is for, if it is one of ours (images/ in this repository): /opt/lmx/start.sh.
+	// 6. Starts pubkey-only sshd reading the read-only mounted authorized_keys file.
 	jupyterCmd := ""
 	if has8888 && jupyterToken != "" {
 		jupyterCmd = fmt.Sprintf(
@@ -2285,6 +2310,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
 		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
 		jupyterCmd +
+		"if [ -x /opt/lmx/start.sh ]; then nohup /opt/lmx/start.sh >/var/log/lmx-start.log 2>&1 & fi ; " +
 		onStartCmd +
 		"exec /usr/sbin/sshd -D -e -h /etc/ssh/lmx_host_ed25519_key $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
 
@@ -2310,6 +2336,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"--label", "lmx.compute.session=" + o.SessionID,
 		"--label", "lmx.compute.volume=" + o.SaveVolumeID,
 		"--restart", "no",
+		// Output is not part of the disk limit: without an end to it a pod could fill the host.
+		"--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
 		"--network", computeBridgeName,
 		"--dns", "1.1.1.1",
 		"--dns", "8.8.8.8",
@@ -2416,7 +2444,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 			dockerArgs = append(dockerArgs, "--device", "/dev/tenstorrent:/dev/tenstorrent")
 		}
 	}
-	dockerArgs = append(dockerArgs, o.DockerImage, "sh", "-c", bootCmd)
+	// Instead of what the image would start (vllm serve, a notebook as some user): bootCmd has to run, as root.
+	dockerArgs = append(dockerArgs, "--user", "0", "--entrypoint", "sh", o.DockerImage, "-c", bootCmd)
 
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("docker", dockerArgs...)
@@ -2660,8 +2689,39 @@ func computeStringField(m map[string]any, key string) string {
 	return s
 }
 
+// computeTemplateImages are the images of the site's templates for an accelerator, the most used first.
+func computeTemplateImages(baseURL, accelerator string) []string {
+	answer, err := fetchJSON("GET", baseURL+"/api/compute/machines?online=1", "", nil)
+	if err != nil {
+		return nil
+	}
+	raw, _ := json.Marshal(answer)
+	var listed struct {
+		Templates []struct {
+			DockerImage      string   `json:"dockerImage"`
+			AcceleratorTypes []string `json:"acceleratorTypes"`
+		} `json:"templates"`
+	}
+	_ = json.Unmarshal(raw, &listed)
+	var images []string
+	for _, template := range listed.Templates {
+		if slices.Contains(template.AcceleratorTypes, accelerator) && !slices.Contains(images, template.DockerImage) {
+			images = append(images, template.DockerImage)
+		}
+	}
+	return images
+}
+
+// prepullMinFreeBytes is the free disk below which a host fetches nothing ahead of a rental.
+const prepullMinFreeBytes = 60 << 30
+
+// prepullComputeImages fetches images before someone rents: a pod whose image is there starts in seconds.
 func prepullComputeImages(images []string) {
 	for _, img := range images {
+		if free := hostFreeDiskBytes(); free > 0 && free < prepullMinFreeBytes {
+			fmt.Printf("[prepull] under %d GB of free disk: %s and the rest are fetched when they are rented\n", int64(prepullMinFreeBytes>>30), img)
+			return
+		}
 		if err := exec.Command("docker", "image", "inspect", img).Run(); err == nil {
 			fmt.Printf("[prepull] cached: %s\n", img)
 			continue
@@ -3037,17 +3097,20 @@ func handleComputeHost(args cliArgs) error {
 
 	// Clean up stale renter images older than 7 days on idle startup so host disk stays healthy.
 	_ = exec.Command("docker", "image", "prune", "-f", "--filter", "until=168h").Run()
-	if hasFlag(args, "prepull") || opt(args, "prepull-images") != "" {
-		imgs := []string{"nvidia/cuda:12.4.1-base-ubuntu22.04"}
-		if custom := opt(args, "prepull-images"); custom != "" {
-			imgs = nil
-			for _, part := range strings.Split(custom, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					imgs = append(imgs, p)
-				}
+	if custom := opt(args, "prepull-images"); custom != "" {
+		var images []string
+		for part := range strings.SplitSeq(custom, ",") {
+			if image := strings.TrimSpace(part); image != "" {
+				images = append(images, image)
 			}
 		}
-		prepullComputeImages(imgs)
+		go prepullComputeImages(images)
+	} else if !hasFlag(args, "no-prepull") && !saveOnly {
+		images := computeTemplateImages(apiURL(args), specs.AcceleratorType)
+		if !hasFlag(args, "prepull") {
+			images = images[:min(1, len(images))]
+		}
+		go prepullComputeImages(images)
 	}
 
 	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; 15m re-validation; Ctrl+C to stop)...\n", apiURL(args))
@@ -3080,6 +3143,18 @@ func handleComputeHost(args cliArgs) error {
 					continue
 				}
 				teardownPod(sid, pod.containerID)
+				continue
+			}
+			if reason := containerExitReason(pod.containerID); reason != "" {
+				fmt.Printf("[exited] the pod of session %s is gone (%s)\n", sid, reason)
+				if pod.volumeID != "" {
+					endPod(pod, reason)
+					continue
+				}
+				teardownPod(sid, pod.containerID)
+				_, _ = sendHeartbeat(map[string]any{
+					"sessionUpdate": map[string]any{"sessionId": sid, "status": "FAILED", "failureReason": reason},
+				})
 				continue
 			}
 			if pod.diskLimitBytes > 0 {
@@ -3522,7 +3597,15 @@ func handleComputeHost(args cliArgs) error {
 		if len(activePods) >= max(1, specs.GPUCount) {
 			pollInterval = 10 * time.Second
 		}
+		// A fast disk takes many GB between two checks of the pods' limits; free space tells at once.
+		free := hostFreeDiskBytes()
+		next := time.After(pollInterval)
+	wait:
 		select {
+		case <-time.After(time.Second):
+			if len(activePods) == 0 || free-hostFreeDiskBytes() < diskRushBytes {
+				goto wait
+			}
 		case event := <-events:
 			event()
 		case <-sigCh:
@@ -3553,7 +3636,7 @@ func handleComputeHost(args cliArgs) error {
 			if len(activePods) > 0 {
 				fmt.Printf("Saving the files of %d session(s) first. Ctrl+C again to leave that for the next start.\n", len(activePods))
 			}
-		case <-time.After(pollInterval):
+		case <-next:
 		}
 	}
 }
