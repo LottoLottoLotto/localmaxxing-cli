@@ -1,0 +1,28 @@
+name: Pod images
+
+# The images of the Compute templates (images/), into ghcr.io/lottolottolotto/localmaxxing-compute:<images/NAME/TAG>.
+# A tag that exists is left alone, so what a template names never changes.
+on:
+  push:
+    branches: ["main"]
+    paths: ["images/**", ".github/workflows/pod-images.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  pytorch:
+    uses: ./.github/workflows/pod-image.yml
+    with: { name: pytorch }
+    secrets: inherit
+  rest:
+    needs: pytorch
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [comfyui, llama-cpp, vllm, unsloth]
+    uses: ./.github/workflows/pod-image.yml
+    with: { name: "${{ matrix.name }}" }
+    secrets: inherit
