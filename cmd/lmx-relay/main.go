@@ -17,6 +17,17 @@
 //	LMX_RELAY_MAX_AGENTS_PER_OWNER registered agents per account (default 32)
 //	LMX_RELAY_CLIENT_IP_HEADER   client address header behind a CDN, e.g. CF-Connecting-IP (default: rightmost X-Forwarded-For)
 //	LMX_RELAY_DRAIN_SECONDS      shutdown grace for in-flight requests (default 60)
+//
+// Compute rentals (off unless LMX_COMPUTE_PUBLIC_HOST is set):
+//
+//	LMX_COMPUTE_PUBLIC_HOST      name hosts connect to, at /compute/tunnel
+//	LMX_COMPUTE_PROXY_DOMAIN     pods are served at https://<session>-<token>-<port>.<domain>; use a domain of its
+//	                             own, never one under the site's (pod pages would count as the site's own)
+//	LMX_COMPUTE_RAW_PORTS        "off": open no TCP ports, SSH goes through LMX_COMPUTE_PROXY_DOMAIN as well, so
+//	                             the relay can stay behind Cloudflare (default on)
+//	LMX_COMPUTE_PORT_MIN, _MAX   the TCP ports otherwise opened for pods (default 30000-31000)
+//	LMX_COMPUTE_MAX_TUNNELS      pods connected at once (default 1024)
+//	LMX_COMPUTE_TUNNEL_SECRET    lets hosts in without asking the site (self-hosted and development only)
 package main
 
 import (
@@ -28,6 +39,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -106,6 +118,10 @@ func main() {
 			fail(err.Error())
 		}
 		proxyDomain := os.Getenv("LMX_COMPUTE_PROXY_DOMAIN")
+		rawPorts := strings.ToLower(envOr("LMX_COMPUTE_RAW_PORTS", "on"))
+		if rawPorts != "on" && rawPorts != "off" {
+			fail("LMX_COMPUTE_RAW_PORTS must be on or off")
+		}
 		computeSrv, err = computetunnel.NewServer(computetunnel.ServerConfig{
 			PublicHost:   computeHost,
 			ProxyDomain:  proxyDomain,
@@ -113,6 +129,8 @@ func main() {
 			PortMin:      portMin,
 			PortMax:      portMax,
 			MaxTunnels:   maxTunnels,
+			NoRawPorts:   rawPorts == "off",
+			ClientIP:     func(r *http.Request) string { return relay.ClientIP(r, clientIPHeader) },
 			SiteURL:      siteURL,
 			TunnelSecret: os.Getenv("LMX_COMPUTE_TUNNEL_SECRET"),
 			Logger:       logger,
@@ -132,7 +150,7 @@ func main() {
 			}
 			baseHandler.ServeHTTP(w, r)
 		})
-		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "proxyDomain", proxyDomain, "portMin", portMin, "portMax", portMax, "maxTunnels", maxTunnels)
+		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "proxyDomain", proxyDomain, "rawPorts", rawPorts, "portMin", portMin, "portMax", portMax, "maxTunnels", maxTunnels)
 	}
 	servers := []*http.Server{
 		{Addr: publicAddr, Handler: publicHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10},

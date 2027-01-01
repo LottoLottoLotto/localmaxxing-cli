@@ -38,6 +38,8 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeSSH(args)
 	case "exec":
 		return handleComputeExec(args)
+	case "ssh-proxy":
+		return handleComputeSSHProxy(args)
 	case "scp":
 		return handleComputeSCP(args)
 	case "logs":
@@ -360,7 +362,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 				return nil, cliError{"launch_failed", fmt.Sprintf("compute session %s %s (%s)", sessionID, out.Session.Status, reason), nil, map[string]any{"sessionId": sessionID, "status": out.Session.Status, "reason": reason}}
 			case "RUNNING":
 				if out.Session.SSHHost != "" && out.Session.SSHPort > 0 {
-					khFlags := sessionKnownHostsOptions(sessionID, out.Session.SSHHost, out.Session.SSHPort, out.Session.SSHHostPublicKey)
+					khFlags := sshSessionOptions(sessionID, out.Session.SSHHost, out.Session.SSHPort, out.Session.SSHHostPublicKey)
 					probeArgs := []string{"-p", strconv.Itoa(out.Session.SSHPort), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"}
 					probeArgs = append(probeArgs, khFlags...)
 					probeArgs = append(probeArgs, idFlags...)
@@ -542,6 +544,42 @@ func resolveComputeSSHEndpoint(args cliArgs, sessionID string) (sshHost string, 
 
 var strictHostEd25519Re = regexp.MustCompile(`^ssh-ed25519\s+([A-Za-z0-9+/=]{40,128})(\s+[A-Za-z0-9._@+-]{1,64})?$`)
 
+// sshSessionOptions are the ssh/scp options for a session: how to reach it and which host key to expect.
+func sshSessionOptions(sessionID, sshHost string, sshPort int, sshHostPubKey string) []string {
+	options := sessionKnownHostsOptions(sessionID, sshHost, sshPort, sshHostPubKey)
+	if !computetunnel.IsSSHHost(sessionID, sshHost, sshPort) {
+		return options
+	}
+	self, err := os.Executable()
+	if err != nil {
+		self = "lmx"
+	}
+	// ssh expands % in the command, then a shell reads it.
+	return append(options, "-o", "ProxyCommand="+strings.ReplaceAll(shellQuote(self), "%", "%%")+" compute ssh-proxy %h")
+}
+
+// handleComputeSSHProxy connects stdin and stdout to a session's SSH server through the relay's HTTPS
+// address: ssh's ProxyCommand. LMX_COMPUTE_RELAY_URL names a relay that is not reached by that address.
+func handleComputeSSHProxy(args cliArgs) error {
+	host := positional(args, 2)
+	if host == "" {
+		return cliError{"missing_argument", `Usage: ssh -o ProxyCommand="lmx compute ssh-proxy %h" root@<sshHost>`, nil, nil}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	conn, err := computetunnel.DialSSH(ctx, host, os.Getenv("LMX_COMPUTE_RELAY_URL"))
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// Either side ending ends the connection: ssh closes stdin only when it is done.
+	done := make(chan error, 2)
+	go func() { _, err := io.Copy(conn, os.Stdin); done <- err }()
+	go func() { _, err := io.Copy(os.Stdout, conn); done <- err }()
+	<-done
+	return nil
+}
+
 // sessionKnownHostsOptions enforces zero-trust end-to-end SSH host key pinning (`StrictHostKeyChecking=yes`)
 // whenever the control plane delivered `sshHostPublicKey` over HTTPS, defeating relay or network MITM even on first connect.
 func sessionKnownHostsOptions(sessionID, sshHost string, sshPort int, sshHostPubKey string) []string {
@@ -576,7 +614,7 @@ func handleComputeSSH(args cliArgs) error {
 	if err != nil {
 		return err
 	}
-	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID, sshHost, sshPort, hostPub)...)
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sshSessionOptions(sessionID, sshHost, sshPort, hostPub)...)
 	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
 	sshArgs = append(sshArgs, "root@"+sshHost)
 	cmd := exec.Command("ssh", sshArgs...)
@@ -596,7 +634,7 @@ func handleComputeExec(args cliArgs) error {
 		return err
 	}
 	remoteCmd := "[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh; cd /workspace 2>/dev/null || true; " + strings.Join(args.positional[3:], " ")
-	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sessionID, sshHost, sshPort, hostPub)...)
+	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sshSessionOptions(sessionID, sshHost, sshPort, hostPub)...)
 	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
 	sshArgs = append(sshArgs, "root@"+sshHost, remoteCmd)
 	cmd := exec.Command("ssh", sshArgs...)
@@ -653,7 +691,7 @@ func handleComputeSCP(args cliArgs) error {
 	if dstRemote {
 		scpDst = fmt.Sprintf("root@%s:%s", sshHost, dstPath)
 	}
-	scpArgs := append([]string{"-r", "-P", strconv.Itoa(sshPort)}, sessionKnownHostsOptions(sid, sshHost, sshPort, hostPub)...)
+	scpArgs := append([]string{"-r", "-P", strconv.Itoa(sshPort)}, sshSessionOptions(sid, sshHost, sshPort, hostPub)...)
 	scpArgs = append(scpArgs, resolveSSHIdentityFlags(args)...)
 	scpArgs = append(scpArgs, scpSrc, scpDst)
 	cmd := exec.Command("scp", scpArgs...)
@@ -2688,14 +2726,14 @@ func handleComputeHost(args cliArgs) error {
 	defer signal.Stop(sigCh)
 
 	type activeComputePod struct {
-		sessionID       string
-		containerID     string
-		dockerImage     string
-		sshFingerprint  string
-		portSlot        int
-		tunnel          *computetunnel.Client
-		diskLimitBytes  int64
-		leaseExpiresAt  time.Time
+		sessionID      string
+		containerID    string
+		dockerImage    string
+		sshFingerprint string
+		portSlot       int
+		tunnel         *computetunnel.Client
+		diskLimitBytes int64
+		leaseExpiresAt time.Time
 	}
 	activePods := map[string]*activeComputePod{}
 	usedSlots := map[int]bool{}
@@ -2998,6 +3036,8 @@ func handleComputeHost(args cliArgs) error {
 						hostAddr = tun.PublicHost
 						if p22, ok := tun.Ports[22]; ok {
 							pubSSHPort = p22
+						} else if tun.ProxyDomain != "" {
+							hostAddr, pubSSHPort = computetunnel.SSHHost(sid, proxyToken, tun.ProxyDomain), 443
 						}
 						for k, origURL := range webURLs {
 							if cp, err := strconv.Atoi(k); err == nil {

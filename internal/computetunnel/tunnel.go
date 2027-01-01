@@ -60,10 +60,16 @@ type ServerConfig struct {
 	MaxTunnels      int
 	MaxTunnelsPerIP int           // max concurrent tunnels per client IP / IPv6 /64 (defaults to 16)
 	ReauthInterval  time.Duration // periodic control-plane session liveness check (defaults to 2m)
-	SiteURL         string        // used by default authorizer if Authorize is nil
-	TunnelSecret    string        // optional static shared secret (for self-hosted / dev)
-	Authorize       AuthorizeFunc
-	Logger          *slog.Logger
+	// NoRawPorts opens no public TCP ports: web ports are reached through ProxyDomain and SSH through a
+	// WebSocket there (DialSSH), so everything can sit behind an HTTPS proxy. Needs ProxyDomain.
+	NoRawPorts bool
+	// ClientIP gives the address a request came from, for MaxTunnelsPerIP; nil takes the connection's own,
+	// which behind a reverse proxy is the same for every host.
+	ClientIP     func(*http.Request) string
+	SiteURL      string // used by default authorizer if Authorize is nil
+	TunnelSecret string // optional static shared secret (for self-hosted / dev)
+	Authorize    AuthorizeFunc
+	Logger       *slog.Logger
 }
 
 // Server accepts outbound host WebSockets on /compute/tunnel and exposes public
@@ -78,6 +84,8 @@ type Server struct {
 	maxTunnels     int
 	maxPerIP       int
 	reauthInterval time.Duration
+	noRawPorts     bool
+	clientIP       func(*http.Request) string
 	authorize      AuthorizeFunc
 	logger         *slog.Logger
 
@@ -143,9 +151,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if authFn == nil {
 		authFn = defaultAuthorizer(strings.TrimRight(cfg.SiteURL, "/"), strings.TrimSpace(cfg.TunnelSecret))
 	}
+	proxyDomain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.ProxyDomain), "."))
+	if cfg.NoRawPorts && proxyDomain == "" {
+		return nil, errors.New("computetunnel: without raw ports a ProxyDomain is required")
+	}
+	clientIP := cfg.ClientIP
+	if clientIP == nil {
+		clientIP = func(r *http.Request) string { return r.RemoteAddr }
+	}
 	return &Server{
 		publicHost:     pub,
-		proxyDomain:    strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.ProxyDomain), ".")),
+		proxyDomain:    proxyDomain,
+		noRawPorts:     cfg.NoRawPorts,
+		clientIP:       clientIP,
 		bindHost:       bind,
 		portMin:        pMin,
 		portMax:        pMax,
@@ -225,7 +243,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ipBucket := clientIPBucket(r.RemoteAddr)
+	if s.noRawPorts && proxyToken == "" {
+		http.Error(w, "this relay needs X-LMX-Proxy-Token: update lmx", http.StatusBadRequest)
+		return
+	}
+
+	ipBucket := clientIPBucket(s.clientIP(r))
 	s.mu.Lock()
 	overIPLimit := ipBucket != "" && s.perIP[ipBucket] >= s.maxPerIP
 	s.mu.Unlock()
@@ -316,8 +339,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go s.reauthLoop(tunnelCtx, at, token)
 
 	var wg sync.WaitGroup
-	for i, cPort := range ports {
-		ln := listeners[i]
+	for i, ln := range listeners {
+		cPort := ports[i]
 		wg.Add(1)
 		go func(containerPort int, l net.Listener) {
 			defer wg.Done()
@@ -413,6 +436,9 @@ func (s *Server) allocateListeners(containerPorts []int) (map[int]int, []net.Lis
 	}
 	if len(s.tunnels) >= s.maxTunnels {
 		return nil, nil, errors.New("max active compute tunnels reached")
+	}
+	if s.noRawPorts {
+		return nil, nil, nil
 	}
 	allocated := make(map[int]int, len(containerPorts))
 	listeners := make([]net.Listener, 0, len(containerPorts))
@@ -516,7 +542,7 @@ func (s *Server) MatchProxyHost(hostHeader string) (sessionID string, port int, 
 		return "", 0, false
 	}
 	p, err := strconv.Atoi(sub[dash+1:])
-	if err != nil || p < 1024 || p > 60000 {
+	if err != nil || (p < 1024 && p != sshPort) || p > 60000 {
 		return "", 0, false
 	}
 	return sub[:dash], p, true
@@ -546,6 +572,10 @@ func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if at == nil || !at.allowedPorts[port] {
 		http.Error(w, "compute session or port not available", http.StatusBadGateway)
+		return
+	}
+	if port == sshPort {
+		serveSSH(w, r, at)
 		return
 	}
 	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
@@ -620,7 +650,7 @@ func proxyIntoYamux(ymux *yamux.Session, containerPort int, renterConn net.Conn)
 type Client struct {
 	PublicHost  string
 	ProxyDomain string
-	Ports       map[int]int // containerPort -> public TCP port on relay
+	Ports       map[int]int // containerPort -> public TCP port on relay; empty when it opens none
 
 	cancel context.CancelFunc
 	ymux   *yamux.Session
@@ -629,8 +659,8 @@ type Client struct {
 
 // DialOptions configures a host-side reverse tunnel connection to lmx-relay.
 type DialOptions struct {
-	RelayURL     string         // e.g. wss://compute.localmaxxing.com/compute/tunnel
-	BearerToken  string         // host's bhk_ API key (or shared tunnel secret)
+	RelayURL     string // e.g. wss://compute.localmaxxing.com/compute/tunnel
+	BearerToken  string // host's bhk_ API key (or shared tunnel secret)
 	MachineID    string
 	SessionID    string
 	ProxyToken   string         // optional random token requiring <sessionId>-<proxyToken>-<port>.<proxyDomain>
@@ -709,7 +739,7 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 		_ = ws.Close(websocket.StatusNormalClosure, hs.Error)
 		return nil, errors.New(hs.Error)
 	}
-	if hs.PublicHost == "" || len(hs.Ports) == 0 {
+	if hs.PublicHost == "" || (len(hs.Ports) == 0 && hs.ProxyDomain == "") {
 		_ = ws.Close(websocket.StatusInternalError, "empty handshake")
 		return nil, errors.New("relay returned empty publicHost or ports")
 	}

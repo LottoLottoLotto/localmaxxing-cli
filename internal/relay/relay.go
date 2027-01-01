@@ -556,11 +556,11 @@ func (a *admission) release() {
 	}
 }
 
-// clientIP is the TCP peer, or, when the peer is a private or loopback
+// ClientIP is the TCP peer, or, when the peer is a private or loopback
 // address (the reverse proxy): the ipHeader value when that header is
 // configured and holds an address, else the rightmost X-Forwarded-For
 // entry, the one that proxy appended. Earlier entries are client-supplied.
-func clientIP(r *http.Request, ipHeader string) string {
+func ClientIP(r *http.Request, ipHeader string) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -746,7 +746,7 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, relayproto.CodeRelayDraining, "relay is shutting down")
 		return
 	}
-	ip := clientIP(r, s.cfg.ClientIPHeader)
+	ip := ClientIP(r, s.cfg.ClientIPHeader)
 	if s.registeredFull() {
 		s.log.Info("agent refused", "remote", ip, "code", relayproto.CodeTooManyAgents)
 		writeError(w, http.StatusTooManyRequests, relayproto.CodeTooManyAgents, "the relay is at its agent limit; retrying")

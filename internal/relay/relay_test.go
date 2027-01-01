@@ -695,7 +695,7 @@ func TestClientIP(t *testing.T) {
 		if c.cf != "" {
 			r.Header.Set("CF-Connecting-IP", c.cf)
 		}
-		if got := clientIP(r, c.header); got != c.want {
+		if got := ClientIP(r, c.header); got != c.want {
 			t.Fatalf("%s + %q + cf %q (header %q) = %s, want %s", c.remote, c.xff, c.cf, c.header, got, c.want)
 		}
 	}
