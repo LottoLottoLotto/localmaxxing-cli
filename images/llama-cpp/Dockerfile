@@ -1,4 +1,4 @@
-FROM ghcr.io/ggml-org/llama.cpp:
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda12-b13880
 LABEL org.opencontainers.image.source="https://github.com/LottoLottoLotto/localmaxxing-cli"
 USER root
 COPY tools.sh /tmp/tools.sh
