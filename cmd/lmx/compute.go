@@ -2485,6 +2485,43 @@ func saveComputeMachineID(baseURL, accel, machineID string) {
 	}
 }
 
+// missingAcceleratorError says why this machine has nothing to rent out, or is nil. A GPU that is there but does
+// not answer (a driver updated without a reboot) must not turn into a listing for a CPU.
+func missingAcceleratorError(preferred string, specs detectedHostSpecs) error {
+	preferred = strings.ToLower(strings.TrimSpace(preferred))
+	if preferred == "cpu" || specs.AcceleratorType != "cpu" {
+		return nil
+	}
+	hints := []string{"To rent out the CPU only: --accelerator cpu"}
+	reason := "no GPU or accelerator was found on this machine"
+	if _, err := exec.LookPath("nvidia-smi"); err == nil && preferred != "tenstorrent" && preferred != "tt" {
+		if out, err := exec.Command("nvidia-smi").CombinedOutput(); err != nil {
+			reason = "the NVIDIA driver does not work: " + lastBytes(strings.SplitN(string(out), "\n", 2)[0], 200)
+			if strings.Contains(string(out), "version mismatch") {
+				hints = []string{"The driver was updated while it was in use: reboot this machine."}
+			}
+		}
+	}
+	return cliError{"accelerator_not_found", reason, hints, nil}
+}
+
+// unsavedComputeMachines are the machines whose stopped pods on this computer have files that were not saved.
+func unsavedComputeMachines() []string {
+	out, err := exec.Command("docker", "ps", "-a", "--filter", "label=lmx.compute.managed=1", "--filter", "status=exited",
+		"--format", "{{.Label \"lmx.compute.machine\"}}\t{{.Label \"lmx.compute.volume\"}}").Output()
+	if err != nil {
+		return nil
+	}
+	var machines []string
+	for line := range strings.Lines(string(out)) {
+		machine, volume, _ := strings.Cut(strings.TrimRight(line, "\n"), "\t")
+		if machine != "" && volume != "" && !slices.Contains(machines, machine) {
+			machines = append(machines, machine)
+		}
+	}
+	return machines
+}
+
 // unsavedComputePod is a container an earlier run of the host left behind with a volume still to be saved.
 type unsavedComputePod struct {
 	containerID, sessionID, volumeID, image string
@@ -2660,6 +2697,19 @@ func handleComputeHost(args cliArgs) error {
 		maxTempLimit = n
 	}
 	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
+	machineID := opt(args, "machine-id")
+	// saveOnly: nothing can be rented out, but an earlier run left files to be saved.
+	saveOnly := false
+	if err := missingAcceleratorError(opt(args, "accelerator"), specs); err != nil {
+		if machineID == "" {
+			machineID = loadSavedComputeMachineID(apiURL(args), opt(args, "accelerator"))
+		}
+		if !slices.Contains(unsavedComputeMachines(), machineID) {
+			return err
+		}
+		saveOnly = true
+		fmt.Fprintf(os.Stderr, "[volume] %v\nNot taking rentals; saving the files an earlier run left, then stopping.\n", err)
+	}
 	overrideCores, _ := strconv.Atoi(opt(args, "cpu-cores"))
 	overrideRAM, _ := strconv.Atoi(opt(args, "ram-gb"))
 	overrideDisk, _ := strconv.Atoi(opt(args, "disk-gb"))
@@ -2693,23 +2743,23 @@ func handleComputeHost(args cliArgs) error {
 		}
 	}
 
-	machineID := opt(args, "machine-id")
 	if machineID == "" && !hasFlag(args, "new") {
 		if savedID := loadSavedComputeMachineID(apiURL(args), specs.AcceleratorType); savedID != "" {
-			if mineRes, err := fetchJSON("GET", apiURL(args)+"/api/compute/machines?mine=true", key, nil); err == nil {
-				raw, _ := json.Marshal(mineRes)
-				var mine struct {
-					Machines []struct {
-						ID              string `json:"id"`
-						AcceleratorType string `json:"acceleratorType"`
-					} `json:"machines"`
-				}
-				_ = json.Unmarshal(raw, &mine)
-				for _, m := range mine.Machines {
-					if m.ID == savedID && (m.AcceleratorType == "" || m.AcceleratorType == specs.AcceleratorType) {
-						machineID = savedID
-						break
-					}
+			mineRes, err := fetchJSON("GET", apiURL(args)+"/api/compute/machines?mine=true", key, nil)
+			if err != nil {
+				return err // no reason to list this machine a second time
+			}
+			raw, _ := json.Marshal(mineRes)
+			var mine struct {
+				Machines []struct {
+					ID string `json:"id"`
+				} `json:"machines"`
+			}
+			_ = json.Unmarshal(raw, &mine)
+			for _, m := range mine.Machines {
+				if m.ID == savedID {
+					machineID = savedID
+					break
 				}
 			}
 		}
@@ -2769,6 +2819,11 @@ func handleComputeHost(args cliArgs) error {
 
 	// Clean up any orphaned managed compute pods for this machine left behind by an unclean daemon crash.
 	unsaved := cleanupOrphanedComputeContainers(machineID)
+	for _, other := range unsavedComputeMachines() {
+		if other != machineID {
+			fmt.Fprintf(os.Stderr, "[volume] machine %s left files here that are not saved, unless its host runs as well. Save them: lmx compute host --machine-id %s\n", other, other)
+		}
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -2829,7 +2884,7 @@ func handleComputeHost(args cliArgs) error {
 	}
 
 	hbURL := apiURL(args) + "/api/compute/machines/" + url.PathEscape(machineID) + "/heartbeat"
-	shuttingDown := false
+	shuttingDown := saveOnly
 	sendHeartbeat := func(body map[string]any) (map[string]any, error) {
 		if shuttingDown {
 			body["status"] = "OFFLINE"
