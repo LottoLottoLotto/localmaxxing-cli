@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -482,6 +484,9 @@ func handleComputeLaunch(args cliArgs) error {
 
 	if hasFlag(args, "wait") && out.Session.ID != "" {
 		waitSec := 180
+		if opt(args, "volume") != "" {
+			waitSec = 6 * 3600 // restoring it takes as long as its size
+		}
 		if wt := opt(args, "wait-timeout"); wt != "" {
 			if n, wErr := strconv.Atoi(wt); wErr == nil && n > 0 {
 				waitSec = n
@@ -760,41 +765,64 @@ func handleComputeStop(args cliArgs) error {
 	}
 	sessionID := positional(args, 2)
 	if sessionID == "" {
-		return cliError{"missing_argument", "Usage: lmx compute stop <sessionId>", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute stop <sessionId> [--wait] [--discard]", nil, nil}
 	}
-	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID)+"/stop", key, nil)
+	discard := hasFlag(args, "discard")
+	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions/"+url.PathEscape(sessionID)+"/stop", key, map[string]any{"discardVolumeChanges": discard})
 	if err != nil {
 		return err
 	}
+	stopped, saved := false, false
 	if hasFlag(args, "wait") {
-		waitSec := 180
-		if wt := opt(args, "wait-timeout"); wt != "" {
-			if n, wErr := strconv.Atoi(wt); wErr == nil && n > 0 {
-				waitSec = n
-			}
-		}
-		deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+		deadline := time.Now().Add(volumeWaitLimit(args))
 		statusURL := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID)
+		lastSaveError := ""
 		for time.Now().Before(deadline) {
 			sParsed, sErr := fetchJSON("GET", statusURL, key, nil)
 			if sErr == nil {
 				sRaw, _ := json.Marshal(sParsed)
 				var sOut struct {
 					Session struct {
-						Status string `json:"status"`
+						Status             string `json:"status"`
+						EphemeralWorkspace bool   `json:"ephemeralWorkspace"`
+						Volume             *struct {
+							LastSyncError string `json:"lastSyncError"`
+						} `json:"volume"`
 					} `json:"session"`
 				}
 				_ = json.Unmarshal(sRaw, &sOut)
+				saveError := ""
+				if sOut.Session.Volume != nil {
+					saveError = sOut.Session.Volume.LastSyncError
+				}
 				if sOut.Session.Status == "STOPPED" || sOut.Session.Status == "FAILED" {
-					parsed = sParsed
+					if saveError != "" {
+						return cliError{"volume_not_saved", "the session stopped without saving its volume: " + saveError, nil, map[string]any{"sessionId": sessionID}}
+					}
+					parsed, stopped, saved = sParsed, true, !sOut.Session.EphemeralWorkspace
 					break
 				}
+				if saveError != "" && saveError != lastSaveError {
+					fmt.Fprintf(os.Stderr, "Not saved yet, the host keeps trying: %s\n", saveError)
+				}
+				lastSaveError = saveError
 			}
 			time.Sleep(1500 * time.Millisecond)
+		}
+		if !stopped {
+			return cliError{"wait_timeout", "the session is still stopping: its volume is being saved", []string{"Its container is no longer billed. See: lmx compute status " + sessionID}, map[string]any{"sessionId": sessionID}}
 		}
 	}
 	if hasFlag(args, "json") {
 		printJSON(args, parsed)
+		return nil
+	}
+	if stopped {
+		if saved {
+			fmt.Printf("Compute session %s stopped; /workspace is saved to its volume.\n", sessionID)
+		} else {
+			fmt.Printf("Compute session %s stopped.\n", sessionID)
+		}
 		return nil
 	}
 	fmt.Printf("Stop requested for compute session %s (any attached writable volume will sync to S3 before teardown).\n", sessionID)
@@ -2096,6 +2124,8 @@ type computeStartOpts struct {
 	ShmGb           int
 	DiskGb          int
 	VolumeRestore   *computeVolumeRestoreSpec
+	// SaveVolumeID is the volume /workspace is saved to when the session ends.
+	SaveVolumeID string
 }
 
 type computeStartedPod struct {
@@ -2106,7 +2136,7 @@ type computeStartedPod struct {
 	SSHHostPublicKey   string
 }
 
-func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
+func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeStartedPod, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("docker not found on PATH: %w", err)
 	}
@@ -2139,7 +2169,7 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		return nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if o.VolumeRestore != nil {
-		if err := restorePortableVolume(o.DockerImage, volName, o.VolumeRestore); err != nil {
+		if err := restoreWorkspace(ctx, o.DockerImage, o.SessionID, o.VolumeRestore); err != nil {
 			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 			return nil, err
 		}
@@ -2249,6 +2279,7 @@ func startComputeContainer(o computeStartOpts) (*computeStartedPod, error) {
 		"--label", "lmx.compute.managed=1",
 		"--label", "lmx.compute.machine=" + o.MachineID,
 		"--label", "lmx.compute.session=" + o.SessionID,
+		"--label", "lmx.compute.volume=" + o.SaveVolumeID,
 		"--restart", "no",
 		"--network", computeBridgeName,
 		"--dns", "1.1.1.1",
@@ -2454,7 +2485,14 @@ func saveComputeMachineID(baseURL, accel, machineID string) {
 	}
 }
 
-func cleanupOrphanedComputeContainers(machineID string) {
+// unsavedComputePod is a container an earlier run of the host left behind with a volume still to be saved.
+type unsavedComputePod struct {
+	containerID, sessionID, volumeID, image string
+}
+
+// cleanupOrphanedComputeContainers removes the pods an earlier run left behind, except those whose /workspace
+// has yet to be saved: they are stopped and returned.
+func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
 	filterArgs := []string{
 		"ps", "-a",
 		"--filter", "label=lmx.compute.managed=1",
@@ -2462,22 +2500,33 @@ func cleanupOrphanedComputeContainers(machineID string) {
 	if machineID != "" {
 		filterArgs = append(filterArgs, "--filter", "label=lmx.compute.machine="+machineID)
 	}
-	filterArgs = append(filterArgs, "--format", "{{.ID}}\t{{.Label \"lmx.compute.session\"}}")
+	filterArgs = append(filterArgs, "--format", "{{.ID}}\t{{.Label \"lmx.compute.session\"}}\t{{.Label \"lmx.compute.volume\"}}\t{{.Image}}")
 	out, err := exec.Command("docker", filterArgs...).Output()
-	if err != nil || len(out) == 0 {
-		return
+	if err != nil {
+		return nil
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		parts := strings.Split(strings.TrimSpace(line), "\t")
-		if len(parts) < 2 {
+	var unsaved []unsavedComputePod
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Split(strings.TrimRight(line, "\n"), "\t")
+		if len(fields) != 4 || fields[0] == "" {
 			continue
 		}
-		cid, sid := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-		if cid != "" {
-			fmt.Printf("[cleanup] removing orphaned compute pod %s (session %s) from prior daemon run\n", cid, sid)
-			stopComputeContainer(cid, sid)
+		pod := unsavedComputePod{containerID: fields[0], sessionID: fields[1], volumeID: fields[2], image: fields[3]}
+		if helpers, err := exec.Command("docker", "ps", "-aq", "--filter", "label=lmx.compute.helper="+pod.sessionID).Output(); err == nil {
+			for _, id := range strings.Fields(string(helpers)) {
+				_ = exec.Command("docker", "rm", "-f", id).Run()
+			}
 		}
+		if pod.sessionID != "" && pod.volumeID != "" {
+			fmt.Printf("[volume] session %s was left with unsaved files by an earlier run; saving them\n", pod.sessionID)
+			_ = exec.Command("docker", "stop", "-t", "10", pod.containerID).Run()
+			unsaved = append(unsaved, pod)
+			continue
+		}
+		fmt.Printf("[cleanup] removing orphaned compute pod %s (session %s) from prior daemon run\n", pod.containerID, pod.sessionID)
+		stopComputeContainer(pod.containerID, pod.sessionID)
 	}
+	return unsaved
 }
 
 func parseComputeHourBlocks(raw string) ([]map[string]any, error) {
@@ -2719,9 +2768,9 @@ func handleComputeHost(args cliArgs) error {
 	}
 
 	// Clean up any orphaned managed compute pods for this machine left behind by an unclean daemon crash.
-	cleanupOrphanedComputeContainers(machineID)
+	unsaved := cleanupOrphanedComputeContainers(machineID)
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
@@ -2734,8 +2783,23 @@ func handleComputeHost(args cliArgs) error {
 		tunnel         *computetunnel.Client
 		diskLimitBytes int64
 		leaseExpiresAt time.Time
+		startedAt      time.Time
+		// running is the report that the pod runs, repeated while the site still asks for its start.
+		running map[string]any
+		// volumeID is the volume /workspace is saved to; empty when it is not.
+		volumeID string
+		// ended: the container is stopped and only the save is left. announced: the site knows.
+		ended     bool
+		announced bool
+		endReason string
+		// cancelSave ends the save in progress; nil when there is none.
+		cancelSave context.CancelFunc
 	}
+	// All of this belongs to this goroutine. Pod starts and volume saves take minutes to hours and run in
+	// their own, which hand back what is to be done about the result as an event.
 	activePods := map[string]*activeComputePod{}
+	starting := map[string]context.CancelFunc{}
+	events := make(chan func(), 64)
 	usedSlots := map[int]bool{}
 	allocSlot := func() int {
 		for i := 0; i < 64; i++ {
@@ -2752,6 +2816,9 @@ func handleComputeHost(args cliArgs) error {
 				_ = pod.tunnel.Close()
 			}
 			stopComputeContainer(firstNonEmpty(pod.containerID, fallbackCID), sid)
+			if pod.cancelSave != nil {
+				pod.cancelSave()
+			}
 			delete(usedSlots, pod.portSlot)
 			delete(activePods, sid)
 			return
@@ -2762,12 +2829,101 @@ func handleComputeHost(args cliArgs) error {
 	}
 
 	hbURL := apiURL(args) + "/api/compute/machines/" + url.PathEscape(machineID) + "/heartbeat"
+	shuttingDown := false
 	sendHeartbeat := func(body map[string]any) (map[string]any, error) {
+		if shuttingDown {
+			body["status"] = "OFFLINE"
+		}
 		res, err := fetchJSON("POST", hbURL, key, body)
 		if err != nil {
 			return nil, err
 		}
 		return asObject(res), nil
+	}
+
+	reportStopped := func(sid string) {
+		_, _ = sendHeartbeat(map[string]any{"sessionUpdate": map[string]any{"sessionId": sid, "status": "STOPPED"}})
+	}
+
+	// startSave saves a pod's /workspace to its volume: once while it runs, or after it ended until it is saved
+	// or the site no longer takes it.
+	startSave := func(pod *activeComputePod) {
+		ctx, cancel := context.WithCancel(context.Background())
+		pod.cancelSave = cancel
+		sid, image, final := pod.sessionID, pod.dockerImage, pod.ended
+		reportError := func(err error) {
+			fmt.Fprintf(os.Stderr, "[volume] session %s: %v\n", sid, err)
+			_, _ = sendHeartbeat(map[string]any{"volumeError": map[string]any{"sessionId": sid, "error": lastBytes(err.Error(), 400)}})
+		}
+		uploader := volumeUploader{
+			endpoint:  apiURL(args) + "/api/compute/volumes/" + url.PathEscape(pod.volumeID) + "/upload",
+			apiKey:    key,
+			sessionID: sid,
+		}
+		if !final {
+			uploader.stallLimit = volumeStallLimit
+		} else {
+			uploader.onRetry = func(err error) {
+				events <- func() {
+					if ctx.Err() == nil {
+						reportError(err)
+					}
+				}
+			}
+		}
+		go func() {
+			var stored volumeArchive
+			var err error
+			if final {
+				stored, err = saveEndedWorkspace(ctx, uploader, image)
+			} else {
+				stored, err = saveWorkspace(ctx, uploader, image, true, 0)
+			}
+			events <- func() {
+				if ctx.Err() != nil {
+					return
+				}
+				cancel()
+				pod.cancelSave = nil
+				if err == nil {
+					fmt.Printf("[volume] saved session %s to %s (%.2f MiB)\n", sid, pod.volumeID, float64(stored.SizeBytes)/(1<<20))
+				} else {
+					reportError(err)
+				}
+				if final {
+					fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, pod.containerID)
+					teardownPod(sid, pod.containerID)
+					reportStopped(sid)
+				}
+			}
+		}()
+	}
+
+	// endPod stops a pod for good. Its files stay until they are saved.
+	endPod := func(pod *activeComputePod, reason string) {
+		if pod.ended {
+			return
+		}
+		pod.ended, pod.endReason = true, reason
+		if pod.cancelSave != nil {
+			pod.cancelSave()
+		}
+		if pod.tunnel != nil {
+			_ = pod.tunnel.Close()
+			pod.tunnel = nil
+		}
+		// Gracefully, so that buffered writes reach /workspace.
+		_ = exec.Command("docker", "stop", "-t", "10", pod.containerID).Run()
+		startSave(pod)
+	}
+
+	for _, left := range unsaved {
+		pod := &activeComputePod{
+			sessionID: left.sessionID, containerID: left.containerID, dockerImage: left.image, volumeID: left.volumeID,
+			portSlot: -1, ended: true, endReason: "host_daemon_restarted", startedAt: time.Now(),
+		}
+		activePods[left.sessionID] = pod
+		startSave(pod)
 	}
 
 	// Clean up stale renter images older than 7 days on idle startup so host disk stays healthy.
@@ -2791,10 +2947,29 @@ func handleComputeHost(args cliArgs) error {
 	var cachedNetDownMbps int
 
 	for {
+		if shuttingDown && len(activePods) == 0 && len(starting) == 0 {
+			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
+			return nil
+		}
 		// Enforce per-pod lease TTL & workspace disk quota watchdogs.
 		for sid, pod := range activePods {
+			if pod.ended {
+				if !pod.announced {
+					update := map[string]any{"sessionId": sid, "status": "SAVING"}
+					if pod.endReason != "" {
+						update["failureReason"] = pod.endReason
+					}
+					_, err := sendHeartbeat(map[string]any{"sessionUpdate": update})
+					pod.announced = err == nil
+				}
+				continue
+			}
 			if !pod.leaseExpiresAt.IsZero() && time.Now().After(pod.leaseExpiresAt) {
 				fmt.Printf("[lease expired] stopping session %s (%s)\n", sid, pod.containerID)
+				if pod.volumeID != "" {
+					endPod(pod, "host_lease_expired")
+					continue
+				}
 				teardownPod(sid, pod.containerID)
 				continue
 			}
@@ -2802,6 +2977,10 @@ func handleComputeHost(args cliArgs) error {
 				used := containerTotalWritableBytes(pod.containerID)
 				if used > pod.diskLimitBytes {
 					fmt.Printf("[disk quota exceeded] %d > %d bytes (rootfs + /workspace); stopping session %s\n", used, pod.diskLimitBytes, sid)
+					if pod.volumeID != "" {
+						endPod(pod, "disk_quota_exceeded")
+						continue
+					}
 					teardownPod(sid, pod.containerID)
 					_, _ = sendHeartbeat(map[string]any{
 						"sessionUpdate": map[string]any{
@@ -2814,6 +2993,10 @@ func handleComputeHost(args cliArgs) error {
 				}
 				if freeBytes := hostFreeDiskBytes(); freeBytes > 0 && freeBytes < 1536*1024*1024 && used > 256*1024*1024 {
 					fmt.Printf("[host disk emergency] <1.5 GiB free on host filesystem; stopping session %s (%d bytes written)\n", sid, used)
+					if pod.volumeID != "" {
+						endPod(pod, "host_disk_exhausted")
+						continue
+					}
 					teardownPod(sid, pod.containerID)
 					_, _ = sendHeartbeat(map[string]any{
 						"sessionUpdate": map[string]any{
@@ -2828,6 +3011,9 @@ func handleComputeHost(args cliArgs) error {
 
 		hbBody := map[string]any{
 			"status": "ONLINE",
+		}
+		if len(starting) > 0 {
+			hbBody["preparing"] = slices.Collect(maps.Keys(starting))
 		}
 		if gpuTel, maxTempC := collectLocalGPUTelemetry(specs.AcceleratorType); len(gpuTel) > 0 {
 			hbBody["gpuTelemetry"] = gpuTel
@@ -2851,6 +3037,9 @@ func handleComputeHost(args cliArgs) error {
 		if len(activePods) > 0 {
 			logsMap := make(map[string]string, len(activePods))
 			for sid, pod := range activePods {
+				if pod.ended {
+					continue
+				}
 				if tail := collectContainerLogsTail(pod.containerID); tail != "" {
 					logsMap[sid] = tail
 				}
@@ -2860,7 +3049,7 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 		for sid, pod := range activePods {
-			if pod.sshFingerprint == "" {
+			if pod.sshFingerprint == "" && !pod.ended {
 				if fp := readContainerSSHFingerprintOnce(pod.containerID); fp != "" {
 					pod.sshFingerprint = fp
 					hbBody["sessionUpdate"] = map[string]any{
@@ -2872,6 +3061,7 @@ func handleComputeHost(args cliArgs) error {
 				}
 			}
 		}
+		asked := time.Now()
 		res, err := sendHeartbeat(hbBody)
 		var serverDraining bool
 		var serverActiveCount int
@@ -2882,16 +3072,29 @@ func handleComputeHost(args cliArgs) error {
 			if ac, ok := res["activeSessionCount"].(float64); ok {
 				serverActiveCount = int(ac)
 			}
-			// Support both multi-card `actions` array and legacy single `action`.
+			rawList, listed := res["actions"].([]any)
+			mentioned := map[string]bool{}
 			var actionList []map[string]any
-			if rawList, ok := res["actions"].([]any); ok && len(rawList) > 0 {
-				for _, item := range rawList {
-					if obj := asObject(item); obj != nil {
-						actionList = append(actionList, obj)
+			for _, item := range rawList {
+				if obj := asObject(item); obj != nil {
+					actionList = append(actionList, obj)
+					mentioned[computeStringField(obj, "sessionId")] = true
+				}
+			}
+			if listed {
+				// The site lists every session that is not over. One it dropped was cancelled, or its volume is no
+				// longer waited for.
+				for sid, pod := range activePods {
+					if !mentioned[sid] && pod.startedAt.Before(asked) {
+						fmt.Printf("[stop] session %s is over; removing it\n", sid)
+						teardownPod(sid, pod.containerID)
 					}
 				}
-			} else if single := asObject(res["action"]); single != nil {
-				actionList = append(actionList, single)
+				for sid, cancel := range starting {
+					if !mentioned[sid] {
+						cancel()
+					}
+				}
 			}
 
 			for _, action := range actionList {
@@ -2901,7 +3104,13 @@ func handleComputeHost(args cliArgs) error {
 					if sid == "" {
 						continue
 					}
-					if _, already := activePods[sid]; already {
+					if pod, already := activePods[sid]; already {
+						if pod.running != nil && pod.startedAt.Before(asked) {
+							_, _ = sendHeartbeat(map[string]any{"sessionUpdate": pod.running})
+						}
+						continue
+					}
+					if starting[sid] != nil || shuttingDown {
 						continue
 					}
 					img := computeStringField(action, "dockerImage")
@@ -2960,191 +3169,172 @@ func handleComputeHost(args cliArgs) error {
 						diskReq = int(d)
 					}
 					volRestore := parseVolumeRestoreSpec(action["volumeRestore"])
+					saveVolumeID := computeStringField(asObject(action["saveVolume"]), "volumeId")
 					slot := allocSlot()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
-					started, startErr := startComputeContainer(computeStartOpts{
-						MachineID:       machineID,
-						SessionID:       sid,
-						DockerImage:     img,
-						Runtime:         containerRuntime,
-						SSHPubKey:       pub,
-						GPUs:            gpus,
-						GPUIndices:      gpuIndices,
-						PortSlot:        slot,
-						AcceleratorType: specs.AcceleratorType,
-						SSHPort:         sshPort,
-						ExposedPorts:    exposed,
-						EnvVars:         envVars,
-						OnStartScript:   onStartScript,
-						PublicHost:      directHost,
-						BindLocalOnly:   relayURL != "",
-						CPUCores:        podCores,
-						RAMGb:           podRAM,
-						ShmGb:           podShm,
-						DiskGb:          diskReq,
-						VolumeRestore:   volRestore,
-					})
-					if startErr != nil {
-						delete(usedSlots, slot)
-						fmt.Fprintf(os.Stderr, "[start] failed: %v\n", startErr)
-						_, _ = sendHeartbeat(map[string]any{
-							"sessionUpdate": map[string]any{
-								"sessionId":     sid,
-								"status":        "FAILED",
-								"failureReason": startErr.Error(),
-							},
-						})
-						continue
-					}
-					cid := started.ContainerID
-					webURLs := started.WebURLs
-					hostPorts := started.HostPorts
-					localSSHPort := hostPorts[22]
-					hostAddr := firstNonEmpty(directHost, "127.0.0.1")
-					pubSSHPort := localSSHPort
-					var podTunnel *computetunnel.Client
-					if relayURL != "" {
-						proxyToken := randomHex16()[:12]
-						localTargets := make(map[int]string, len(hostPorts))
-						for cPort, hPort := range hostPorts {
-							localTargets[cPort] = fmt.Sprintf("127.0.0.1:%d", hPort)
+					startCtx, cancelStart := context.WithCancel(context.Background())
+					starting[sid] = cancelStart
+					go func() {
+						fail := func(reason string) {
+							events <- func() {
+								defer cancelStart()
+								delete(starting, sid)
+								delete(usedSlots, slot)
+								fmt.Fprintf(os.Stderr, "[start] session %s failed: %s\n", sid, reason)
+								_, _ = sendHeartbeat(map[string]any{
+									"sessionUpdate": map[string]any{"sessionId": sid, "status": "FAILED", "failureReason": lastBytes(reason, 400)},
+								})
+							}
 						}
-						dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
-						tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
-							RelayURL:     relayURL,
-							BearerToken:  key,
-							MachineID:    machineID,
-							SessionID:    sid,
-							ProxyToken:   proxyToken,
-							LocalTargets: localTargets,
+						started, startErr := startComputeContainer(startCtx, computeStartOpts{
+							MachineID:       machineID,
+							SessionID:       sid,
+							DockerImage:     img,
+							Runtime:         containerRuntime,
+							SSHPubKey:       pub,
+							GPUs:            gpus,
+							GPUIndices:      gpuIndices,
+							PortSlot:        slot,
+							AcceleratorType: specs.AcceleratorType,
+							SSHPort:         sshPort,
+							ExposedPorts:    exposed,
+							EnvVars:         envVars,
+							OnStartScript:   onStartScript,
+							PublicHost:      directHost,
+							BindLocalOnly:   relayURL != "",
+							CPUCores:        podCores,
+							RAMGb:           podRAM,
+							ShmGb:           podShm,
+							DiskGb:          diskReq,
+							VolumeRestore:   volRestore,
+							SaveVolumeID:    saveVolumeID,
 						})
-						dialCancel()
-						if tunErr != nil {
-							fmt.Fprintf(os.Stderr, "[tunnel] failed: %v\n", tunErr)
-							stopComputeContainer(cid, sid)
-							delete(usedSlots, slot)
-							_, _ = sendHeartbeat(map[string]any{
-								"sessionUpdate": map[string]any{
-									"sessionId":     sid,
-									"status":        "FAILED",
-									"failureReason": "relay_tunnel_failed: " + tunErr.Error(),
-								},
+						if startErr != nil {
+							fail(startErr.Error())
+							return
+						}
+						cid := started.ContainerID
+						webURLs := started.WebURLs
+						hostPorts := started.HostPorts
+						localSSHPort := hostPorts[22]
+						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
+						pubSSHPort := localSSHPort
+						var podTunnel *computetunnel.Client
+						if relayURL != "" {
+							proxyToken := randomHex16()[:12]
+							localTargets := make(map[int]string, len(hostPorts))
+							for cPort, hPort := range hostPorts {
+								localTargets[cPort] = fmt.Sprintf("127.0.0.1:%d", hPort)
+							}
+							dialCtx, dialCancel := context.WithTimeout(startCtx, 15*time.Second)
+							tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
+								RelayURL:     relayURL,
+								BearerToken:  key,
+								MachineID:    machineID,
+								SessionID:    sid,
+								ProxyToken:   proxyToken,
+								LocalTargets: localTargets,
 							})
-							continue
-						}
-						podTunnel = tun
-						hostAddr = tun.PublicHost
-						if p22, ok := tun.Ports[22]; ok {
-							pubSSHPort = p22
-						} else if tun.ProxyDomain != "" {
-							hostAddr, pubSSHPort = computetunnel.SSHHost(sid, proxyToken, tun.ProxyDomain), 443
-						}
-						for k, origURL := range webURLs {
-							if cp, err := strconv.Atoi(k); err == nil {
-								if u, uErr := url.Parse(origURL); uErr == nil {
-									if tun.ProxyDomain != "" {
-										u.Scheme = "https"
-										u.Host = fmt.Sprintf("%s-%s-%d.%s", strings.ToLower(sid), proxyToken, cp, tun.ProxyDomain)
-										webURLs[k] = u.String()
-									} else if pubP, ok := tun.Ports[cp]; ok {
-										u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
-										webURLs[k] = u.String()
+							dialCancel()
+							if tunErr != nil {
+								stopComputeContainer(cid, sid)
+								fail("relay_tunnel_failed: " + tunErr.Error())
+								return
+							}
+							podTunnel = tun
+							hostAddr = tun.PublicHost
+							if p22, ok := tun.Ports[22]; ok {
+								pubSSHPort = p22
+							} else if tun.ProxyDomain != "" {
+								hostAddr, pubSSHPort = computetunnel.SSHHost(sid, proxyToken, tun.ProxyDomain), 443
+							}
+							for k, origURL := range webURLs {
+								if cp, err := strconv.Atoi(k); err == nil {
+									if u, uErr := url.Parse(origURL); uErr == nil {
+										if tun.ProxyDomain != "" {
+											u.Scheme = "https"
+											u.Host = fmt.Sprintf("%s-%s-%d.%s", strings.ToLower(sid), proxyToken, cp, tun.ProxyDomain)
+											webURLs[k] = u.String()
+										} else if pubP, ok := tun.Ports[cp]; ok {
+											u.Host = fmt.Sprintf("%s:%d", tun.PublicHost, pubP)
+											webURLs[k] = u.String()
+										}
 									}
 								}
 							}
+							fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
 						}
-						fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
-					}
-					hostFP := firstNonEmpty(started.SSHHostFingerprint, readContainerSSHFingerprint(cid))
-					hostPub := started.SSHHostPublicKey
-					if hostFP != "" {
-						fmt.Printf("[ssh] pinned host key fingerprint: %s\n", hostFP)
-					}
-					activePods[sid] = &activeComputePod{
-						sessionID:      sid,
-						containerID:    cid,
-						dockerImage:    img,
-						sshFingerprint: hostFP,
-						portSlot:       slot,
-						tunnel:         podTunnel,
-						diskLimitBytes: int64(diskReq) * 1024 * 1024 * 1024,
-						leaseExpiresAt: time.Now().Add(5 * time.Minute),
-					}
-					fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
-					update := map[string]any{
-						"sessionId":   sid,
-						"status":      "RUNNING",
-						"containerId": cid,
-						"sshHost":     hostAddr,
-						"sshPort":     pubSSHPort,
-					}
-					if hostFP != "" {
-						update["sshHostFingerprint"] = hostFP
-					}
-					if hostPub != "" {
-						update["sshHostPublicKey"] = hostPub
-					}
-					if len(webURLs) > 0 {
-						update["webUrls"] = webURLs
-					}
-					if tail := collectContainerLogsTail(cid); tail != "" {
-						update["logsTail"] = tail
-					}
-					_, _ = sendHeartbeat(map[string]any{"sessionUpdate": update})
+						hostFP := firstNonEmpty(started.SSHHostFingerprint, readContainerSSHFingerprint(cid))
+						hostPub := started.SSHHostPublicKey
+						if hostFP != "" {
+							fmt.Printf("[ssh] pinned host key fingerprint: %s\n", hostFP)
+						}
+						pod := &activeComputePod{
+							sessionID:      sid,
+							containerID:    cid,
+							dockerImage:    img,
+							sshFingerprint: hostFP,
+							portSlot:       slot,
+							tunnel:         podTunnel,
+							diskLimitBytes: int64(diskReq) * 1024 * 1024 * 1024,
+							leaseExpiresAt: time.Now().Add(5 * time.Minute),
+							volumeID:       saveVolumeID,
+						}
+						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
+						update := map[string]any{
+							"sessionId":   sid,
+							"status":      "RUNNING",
+							"containerId": cid,
+							"sshHost":     hostAddr,
+							"sshPort":     pubSSHPort,
+						}
+						if hostFP != "" {
+							update["sshHostFingerprint"] = hostFP
+						}
+						if hostPub != "" {
+							update["sshHostPublicKey"] = hostPub
+						}
+						if len(webURLs) > 0 {
+							update["webUrls"] = webURLs
+						}
+						if tail := collectContainerLogsTail(cid); tail != "" {
+							update["logsTail"] = tail
+						}
+						events <- func() {
+							defer cancelStart()
+							delete(starting, sid)
+							pod.startedAt, pod.running = time.Now(), update
+							activePods[sid] = pod
+							if startCtx.Err() != nil {
+								fmt.Printf("[stop] session %s was cancelled while it started\n", sid)
+								teardownPod(sid, cid)
+								return
+							}
+							_, _ = sendHeartbeat(map[string]any{"sessionUpdate": update})
+						}
+					}()
 
 				case "stop":
 					sid := computeStringField(action, "sessionId")
 					cid := computeStringField(action, "containerId")
+					saves := computeStringField(asObject(action["saveVolume"]), "volumeId") != ""
 					pod, active := activePods[sid]
-					if !active && cid == "" {
-						// Host restarted and lost the container earlier; report STOPPED so the server finalizes cleanly.
-						_, _ = sendHeartbeat(map[string]any{
-							"sessionUpdate": map[string]any{
-								"sessionId": sid,
-								"status":    "STOPPED",
-							},
-						})
-						continue
-					}
-					sessionUpdate := map[string]any{
-						"sessionId": sid,
-						"status":    "STOPPED",
-					}
-					if upSpec := parseVolumeUploadSpec(action["volumeUpload"]); upSpec != nil && sid != "" {
-						stopCID := cid
-						packImg := "alpine:3.22"
-						if pod != nil {
-							if pod.containerID != "" {
-								stopCID = pod.containerID
-							}
-							if pod.dockerImage != "" {
-								packImg = pod.dockerImage
-							}
+					switch {
+					case active && saves && pod.volumeID != "":
+						// Listed again with every heartbeat until the save is done.
+						endPod(pod, "")
+					case starting[sid] != nil:
+						starting[sid]()
+					default:
+						if saves {
+							_, _ = sendHeartbeat(map[string]any{"volumeError": map[string]any{
+								"sessionId": sid, "error": "The host no longer has this session's files; what was saved last is kept.",
+							}})
 						}
-						if stopCID != "" {
-							// Gracefully stop the container first so buffered writes flush to /workspace before archiving.
-							_ = exec.Command("docker", "stop", "-t", "5", stopCID).Run()
-						}
-						sz, sha, syncErr := syncPortableVolumeToS3(packImg, "lmx-ws-"+sid, upSpec)
-						if syncErr != nil {
-							fmt.Fprintf(os.Stderr, "[volume] sync error for %s: %v\n", upSpec.VolumeID, syncErr)
-							sessionUpdate["volumeSyncReport"] = map[string]any{
-								"volumeId": upSpec.VolumeID,
-								"error":    syncErr.Error(),
-							}
-						} else {
-							sessionUpdate["volumeSyncReport"] = map[string]any{
-								"volumeId":  upSpec.VolumeID,
-								"sizeBytes": sz,
-								"sha256":    sha,
-							}
-						}
+						fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
+						teardownPod(sid, cid)
+						reportStopped(sid)
 					}
-					fmt.Printf("[stop] tearing down session %s (%s)...\n", sid, cid)
-					teardownPod(sid, cid)
-					_, _ = sendHeartbeat(map[string]any{
-						"sessionUpdate": sessionUpdate,
-					})
 
 				case "keepalive":
 					sid := computeStringField(action, "sessionId")
@@ -3154,23 +3344,10 @@ func handleComputeHost(args cliArgs) error {
 								pod.leaseExpiresAt = t
 							}
 						}
-						if upSpec := parseVolumeUploadSpec(action["volumeUpload"]); upSpec != nil {
-							packImg := firstNonEmpty(pod.dockerImage, "alpine:3.22")
-							sz, sha, syncErr := syncPortableVolumeToS3(packImg, "lmx-ws-"+sid, upSpec)
-							report := map[string]any{
-								"sessionId": sid,
-								"volumeId":  upSpec.VolumeID,
-							}
-							if syncErr != nil {
-								fmt.Fprintf(os.Stderr, "[volume] live checkpoint error for %s: %v\n", upSpec.VolumeID, syncErr)
-								report["error"] = syncErr.Error()
-							} else {
-								report["sizeBytes"] = sz
-								report["sha256"] = sha
-							}
-							_, _ = sendHeartbeat(map[string]any{"volumeSyncReport": report})
+						if asObject(action["saveVolume"]) != nil && pod.volumeID != "" && pod.cancelSave == nil && !pod.ended {
+							startSave(pod)
 						}
-					} else if sid != "" {
+					} else if sid != "" && starting[sid] == nil {
 						// Server believes session is RUNNING, but container is gone (e.g. host rebooted/restarted).
 						fmt.Printf("[reconcile] reporting orphaned server session %s as FAILED (container missing after restart)\n", sid)
 						_, _ = sendHeartbeat(map[string]any{
@@ -3185,7 +3362,7 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 
-		if exitWhenDrained && serverDraining && len(activePods) == 0 && serverActiveCount == 0 {
+		if exitWhenDrained && serverDraining && len(activePods) == 0 && len(starting) == 0 && serverActiveCount == 0 {
 			fmt.Println("[drain] machine is drained with 0 active sessions; shutting down host cleanly.")
 			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			return nil
@@ -3196,9 +3373,24 @@ func handleComputeHost(args cliArgs) error {
 			pollInterval = 10 * time.Second
 		}
 		select {
+		case event := <-events:
+			event()
 		case <-sigCh:
+			if shuttingDown {
+				fmt.Println("\nStopped. Files that are not saved stay on this machine: run `lmx compute host` again to save them.")
+				_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
+				return nil
+			}
 			fmt.Println("\nShutting down compute host...")
+			shuttingDown = true
+			for _, cancel := range starting {
+				cancel()
+			}
 			for sid, pod := range activePods {
+				if pod.volumeID != "" {
+					endPod(pod, "host_shut_down")
+					continue
+				}
 				teardownPod(sid, pod.containerID)
 				_, _ = sendHeartbeat(map[string]any{
 					"status": "OFFLINE",
@@ -3208,8 +3400,9 @@ func handleComputeHost(args cliArgs) error {
 					},
 				})
 			}
-			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
-			return nil
+			if len(activePods) > 0 {
+				fmt.Printf("Saving the files of %d session(s) first. Ctrl+C again to leave that for the next start.\n", len(activePods))
+			}
 		case <-time.After(pollInterval):
 		}
 	}

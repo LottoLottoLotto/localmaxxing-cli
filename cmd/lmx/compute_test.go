@@ -2,10 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -255,6 +259,8 @@ Gathering Information ━━━ 100%
 	// 12. Portable volume CLI (`create`, `push`, `download`, `ls`) transfers .tar.gz directly to presigned S3 URLs.
 	var storedArchive []byte
 	var confirmedSha string
+	parts := map[string][]byte{}
+	var partsMu sync.Mutex
 	var volSrv *httptest.Server
 	volSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -267,26 +273,30 @@ Gathering Information ━━━ 100%
 		case r.Method == "POST" && r.URL.Path == "/api/compute/volumes/cv_1/upload":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"volumeId":  "cv_1",
-				"maxBytes":  100 * 1024 * 1024,
-				"uploadUrl": volSrv.URL + "/s3-direct/cv_1.tar.gz",
+				"volumeId": "cv_1",
+				"maxBytes": 100 * 1024 * 1024,
+				"partSize": 16,
+				"uploadId": "up_1",
 			})
-		case r.Method == "PUT" && r.URL.Path == "/s3-direct/cv_1.tar.gz":
-			b, _ := os.ReadFile("/dev/null")
-			_ = b
-			buf := make([]byte, r.ContentLength)
-			n, _ := r.Body.Read(buf)
-			if int64(n) < r.ContentLength {
-				rest := make([]byte, r.ContentLength-int64(n))
-				_, _ = r.Body.Read(rest)
-				buf = append(buf[:n], rest...)
+		case r.Method == "POST" && r.URL.Path == "/api/compute/volumes/cv_1/upload/part":
+			var body struct {
+				PartNumber int `json:"partNumber"`
 			}
-			storedArchive = buf
-			w.WriteHeader(http.StatusOK)
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"url": fmt.Sprintf("%s/s3-direct/part?n=%d", volSrv.URL, body.PartNumber)})
+		case r.Method == "PUT" && r.URL.Path == "/s3-direct/part":
+			part, _ := io.ReadAll(r.Body)
+			partsMu.Lock()
+			parts[r.URL.Query().Get("n")] = part
+			partsMu.Unlock()
+			w.Header().Set("ETag", `"`+r.URL.Query().Get("n")+`"`)
 		case r.Method == "PATCH" && r.URL.Path == "/api/compute/volumes/cv_1/upload":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			confirmedSha, _ = body["sha256"].(string)
+			for _, etag := range body["etags"].([]any) {
+				storedArchive = append(storedArchive, parts[strings.Trim(etag.(string), `"`)]...)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"volume": map[string]any{"id": "cv_1", "sizeBytes": len(storedArchive), "sha256": confirmedSha},
