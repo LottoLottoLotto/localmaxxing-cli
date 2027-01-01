@@ -2465,7 +2465,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 			}
 			gpuFlag = "device=" + strings.Join(parts, ",")
 		}
-		dockerArgs = append(dockerArgs, "--gpus", gpuFlag)
+		// Engines pin the memory they move to the GPU; it stays within the pod's memory limit.
+		dockerArgs = append(dockerArgs, "--gpus", gpuFlag, "--ulimit", "memlock=-1:-1")
 	} else if o.AcceleratorType == "tenstorrent" {
 		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, unlimited memlock,
 		// and isolated per-session 1G/2M hugetlbfs subdirectories so containers never see or collide with
