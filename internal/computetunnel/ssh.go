@@ -42,7 +42,7 @@ func serveSSH(w http.ResponseWriter, r *http.Request, at *activeTunnel) {
 	if err != nil {
 		return
 	}
-	proxyIntoYamux(at.ymux, sshPort, websocket.NetConn(r.Context(), ws, websocket.MessageBinary))
+	at.proxy(sshPort, websocket.NetConn(r.Context(), ws, websocket.MessageBinary))
 }
 
 // DialSSH connects to a session's SSH server by its SSHHost. via is the relay's URL when it is not reached

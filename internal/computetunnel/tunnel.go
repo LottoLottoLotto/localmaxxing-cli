@@ -107,6 +107,7 @@ type activeTunnel struct {
 	ports        []int
 	listeners    []net.Listener
 	ymux         *yamux.Session
+	answered     chan struct{} // closed once the host has its handshake response
 	cancel       context.CancelFunc
 }
 
@@ -278,21 +279,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(-1) // yamux handles framing & flow control
 
-	// Send allocated ports before switching the WebSocket to binary yamux mode.
-	hsBytes, _ := json.Marshal(HandshakeResponse{
-		PublicHost:  s.publicHost,
-		ProxyDomain: s.proxyDomain,
-		Ports:       allocated,
-	})
-	hsCtx, hsCancel := context.WithTimeout(r.Context(), 10*time.Second)
-	err = ws.Write(hsCtx, websocket.MessageText, hsBytes)
-	hsCancel()
-	if err != nil {
-		_ = ws.Close(websocket.StatusInternalError, "handshake write failed")
-		s.releaseListeners(allocated, listeners)
-		return
-	}
-
 	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
 	nc := websocket.NetConn(tunnelCtx, ws, websocket.MessageBinary)
 	ymCfg := yamux.DefaultConfig()
@@ -324,6 +310,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ports:        allocSlice,
 		listeners:    listeners,
 		ymux:         ymux,
+		answered:     make(chan struct{}),
 		cancel:       tunnelCancel,
 	}
 	if !s.registerTunnel(at) {
@@ -332,6 +319,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.releaseListeners(allocated, listeners)
 		return
 	}
+
+	// Registered before the host hears of it, so that it can be reached and counts from then on. The answer is
+	// text: no stream opens (binary yamux frames) until it is sent.
+	hsBytes, _ := json.Marshal(HandshakeResponse{
+		PublicHost:  s.publicHost,
+		ProxyDomain: s.proxyDomain,
+		Ports:       allocated,
+	})
+	hsCtx, hsCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	err = ws.Write(hsCtx, websocket.MessageText, hsBytes)
+	hsCancel()
+	if err != nil {
+		s.cleanupTunnel(at)
+		return
+	}
+	close(at.answered)
 
 	s.logger.Info("compute tunnel opened", "machineId", machineID, "sessionId", sessionID, "ports", allocated)
 
@@ -349,7 +352,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if acceptErr != nil {
 					return
 				}
-				go proxyIntoYamux(ymux, containerPort, conn)
+				go at.proxy(containerPort, conn)
 			}
 		}(cPort, ln)
 	}
@@ -583,7 +586,7 @@ func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	rp.FlushInterval = -1 // stream SSE / WebSocket frames immediately
 	rp.Transport = &http.Transport{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			stream, err := at.ymux.Open()
+			stream, err := at.openStream()
 			if err != nil {
 				return nil, err
 			}
@@ -627,13 +630,21 @@ func (s *Server) ActiveCount() int {
 	return len(s.tunnels)
 }
 
-func proxyIntoYamux(ymux *yamux.Session, containerPort int, renterConn net.Conn) {
+func (at *activeTunnel) openStream() (*yamux.Stream, error) {
+	select {
+	case <-at.answered:
+	case <-at.ymux.CloseChan():
+	}
+	return at.ymux.OpenStream()
+}
+
+func (at *activeTunnel) proxy(containerPort int, renterConn net.Conn) {
 	defer renterConn.Close()
 	if tc, ok := renterConn.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	stream, err := ymux.Open()
+	stream, err := at.openStream()
 	if err != nil {
 		return
 	}
