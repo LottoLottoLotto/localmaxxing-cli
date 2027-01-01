@@ -775,10 +775,12 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 	admitted.endHandshake()
 	if err != nil {
 		s.log.Info("agent rejected", "remote", ip, "reason", err.Error())
-		// The agent hangs up once it has read why; closing first can lose the message.
-		select {
-		case <-session.CloseChan():
-		case <-time.After(rejectLinger):
+		// An agent that was told why hangs up once it has read it; closing first can lose the message.
+		if errors.As(err, new(rejectedError)) {
+			select {
+			case <-session.CloseChan():
+			case <-time.After(rejectLinger):
+			}
 		}
 		return
 	}
@@ -804,6 +806,11 @@ func (s *Server) refuseAgentStreams(ag *agent) {
 	ag.close()
 }
 
+// rejectedError is the code an agent was refused with, and has been sent.
+type rejectedError string
+
+func (e rejectedError) Error() string { return string(e) }
+
 // rejectLinger is how long a refused agent gets to read the reason.
 const rejectLinger = time.Second
 
@@ -820,7 +827,7 @@ func (s *Server) handshake(ctx context.Context, session *yamux.Session, apiKey s
 	reject := func(code, message string) error {
 		_ = control.Write(relayproto.Notice{Type: relayproto.TypeError, Code: code, Message: message}, writeTimeout)
 		_ = control.Close()
-		return errors.New(code)
+		return rejectedError(code)
 	}
 	kind, raw, err := control.Read(max(time.Until(deadline), time.Millisecond))
 	if err != nil {
