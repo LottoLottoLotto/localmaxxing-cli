@@ -2169,6 +2169,10 @@ func containerExitReason(containerID string) string {
 // diskRushBytes is how much the host's free space may fall before the pods' disk limits are checked early.
 const diskRushBytes = 1 << 30
 
+// podPidsPerGPU is how many processes and threads a pod may have for each GPU. An inference engine has hundreds and
+// training with data loaders more; a fork bomb has to end well before it is felt on the host.
+const podPidsPerGPU = 4096
+
 func validateComputeRuntime(rt string) (normalized string, isolationTier string, err error) {
 	s := strings.TrimSpace(rt)
 	switch s {
@@ -2399,7 +2403,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"--cap-add", "NET_BIND_SERVICE",
 		"--cap-add", "SYS_CHROOT",
 		"--cap-add", "AUDIT_WRITE",
-		"--pids-limit", "512",
+		"--pids-limit", strconv.Itoa(podPidsPerGPU * max(1, len(o.GPUIndices))),
 		"--ulimit", "nofile=65536:65536",
 		// No single file above the disk limit: one fast writer could otherwise pass it before it is noticed.
 		"--ulimit", fmt.Sprintf("fsize=%d", int64(max(1, o.DiskGb))<<30),
