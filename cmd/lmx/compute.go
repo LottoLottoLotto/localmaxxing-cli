@@ -264,9 +264,9 @@ func resolveDefaultComputeSSHKeyPair(pathFlag string, createIfMissing bool) (pri
 	// Serialize concurrent first-run `lmx compute launch` calls from parallel subagents so the second
 	// caller reuses the newly created keypair instead of failing or overwriting it mid-launch.
 	if lockF, lErr := os.OpenFile(managedPriv+".lock", os.O_CREATE|os.O_RDWR, 0o600); lErr == nil {
-		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX)
+		lockFile(lockF)
 		defer func() {
-			_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+			unlockFile(lockF)
 			_ = lockF.Close()
 		}()
 	}
@@ -1283,16 +1283,6 @@ func isApprovedComputeTemplateImage(img string) bool {
 		}
 	}
 	return false
-}
-
-func hostFreeDiskBytes() int64 {
-	var st syscall.Statfs_t
-	for _, p := range []string{"/var/lib/docker", "/"} {
-		if err := syscall.Statfs(p, &st); err == nil && st.Bsize > 0 {
-			return int64(st.Bavail) * int64(st.Bsize)
-		}
-	}
-	return 0
 }
 
 func hostFreeDiskGb() int64 {
@@ -2624,9 +2614,9 @@ func saveComputeMachineID(baseURL, accel, machineID string) {
 	p := computeMachineStatePath()
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	if lockF, lErr := os.OpenFile(p+".lock", os.O_CREATE|os.O_RDWR, 0o600); lErr == nil {
-		_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_EX)
+		lockFile(lockF)
 		defer func() {
-			_ = syscall.Flock(int(lockF.Fd()), syscall.LOCK_UN)
+			unlockFile(lockF)
 			_ = lockF.Close()
 		}()
 	}

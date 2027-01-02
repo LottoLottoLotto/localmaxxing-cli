@@ -24,3 +24,11 @@ jobs:
 
       - name: Build Go CLI
         run: go build ./cmd/lmx
+
+      # The release builds these; what compiles on Linux only would stop it there.
+      - name: Build for the other systems
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/lmx
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/lmx
