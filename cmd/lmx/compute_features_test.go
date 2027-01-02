@@ -296,6 +296,15 @@ func TestDiscoverHostHFCacheAndBootSnippet(t *testing.T) {
 			t.Fatalf("expected parseComputeEnvList to block %q", forbidden)
 		}
 	}
+	// Verify private host-local prefixes (tt-model/*, lottolabs/*, inkling2-p150:*) are NOT treated as public approved templates.
+	for _, privImg := range []string{"tt-model/inkling2-mini-tt-p150:9703f11f4bcc", "lottolabs/inkling2-mini-tt-p150:bspec-pipe", "inkling2-p150:dev-33"} {
+		if isApprovedComputeTemplateImage(privImg) {
+			t.Fatalf("private host image %q must NEVER skip remote pull authorization", privImg)
+		}
+	}
+	if !isApprovedComputeTemplateImage("ghcr.io/lottolottolotto/localmaxxing-compute:tenstorrent-metal-r1") {
+		t.Fatal("expected official tenstorrent-metal-r1 template to be approved")
+	}
 }
 
 func TestWritePodWebTerminalAuthAndPTY(t *testing.T) {

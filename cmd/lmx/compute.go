@@ -1720,6 +1720,12 @@ func checkComputeFirewallActive() bool {
 
 func isApprovedComputeTemplateImage(img string) bool {
 	low := strings.ToLower(strings.TrimSpace(img))
+	switch low {
+	case "ubuntu:24.04", "ubuntu:22.04", "debian:bookworm-slim", "alpine:3.20":
+		return true
+	}
+	// Only verified PUBLIC upstream / official template prefixes may use the local Docker cache without
+	// re-verifying remote registry pull authorization. Never include host-local private prefixes here!
 	approvedPrefixes := []string{
 		"pytorch/pytorch:",
 		"unsloth/unsloth:",
@@ -1728,8 +1734,7 @@ func isApprovedComputeTemplateImage(img string) bool {
 		"ghcr.io/tenstorrent/",
 		"ghcr.io/lottolottolotto/localmaxxing-compute:",
 		"nvidia/cuda:",
-		"tt-model/",
-		"lottolabs/",
+		"rocm/pytorch:",
 	}
 	for _, p := range approvedPrefixes {
 		if strings.HasPrefix(low, p) {
@@ -2941,15 +2946,21 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	if freeBytes := hostFreeDiskBytes(); freeBytes > 0 && freeBytes < 2*1024*1024*1024 {
 		return nil, fmt.Errorf("insufficient host disk space (< 2 GB free on host filesystem)")
 	}
-	// Skip docker pull when the image is already cached locally (e.g. via --prepull) for ~2s boots.
-	if err := exec.Command("docker", "image", "inspect", o.DockerImage).Run(); err != nil {
-		freeGb := hostFreeDiskGb()
-		minNeeded := int64(max(5, o.DiskGb))
-		if freeGb > 0 && freeGb < minNeeded {
-			return nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
+	// Security ("host -> rental" isolation): ONLY skip `docker pull` for known-public official template images
+	// that are already cached locally. For ANY custom image name, we MUST run `pullDockerImageWithRegistryAuth`
+	// using an isolated empty/renter-only DOCKER_CONFIG (never the host's ~/.docker/config.json!) so a renter
+	// can NEVER boot a host's private local-only `docker build` image or private registry repo!
+	isCached := exec.Command("docker", "image", "inspect", o.DockerImage).Run() == nil
+	if !isCached || !isApprovedComputeTemplateImage(o.DockerImage) {
+		if !isCached {
+			freeGb := hostFreeDiskGb()
+			minNeeded := int64(max(5, o.DiskGb))
+			if freeGb > 0 && freeGb < minNeeded {
+				return nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
+			}
 		}
 		if err := pullDockerImageWithRegistryAuth(ctx, o.DockerImage, o.RegistryAuth); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("image %s is not publicly pullable and was not authorized by renter registry credentials: %w", o.DockerImage, err)
 		}
 	}
 

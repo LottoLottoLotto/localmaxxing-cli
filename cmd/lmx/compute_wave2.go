@@ -40,19 +40,23 @@ func parseRegistryCreds(raw any) *computeRegistryCreds {
 	return &computeRegistryCreds{RegistryHost: host, Username: user, Token: tok}
 }
 
-// withIsolatedDockerRegistryConfig creates a short-lived DOCKER_CONFIG directory logged in via --password-stdin
-// so private credentials never appear in `ps` argv or touch the host's ~/.docker/config.json.
+// withIsolatedDockerRegistryConfig ALWAYS creates a fresh temporary DOCKER_CONFIG directory (even when
+// creds == nil!) so renter image pulls and snapshots can NEVER use the host user's personal ~/.docker/config.json
+// credentials to access private host repositories.
 func withIsolatedDockerRegistryConfig(ctx context.Context, creds *computeRegistryCreds, fn func(env []string) error) error {
-	if creds == nil {
-		return fn(nil)
-	}
 	tmpCfg, err := os.MkdirTemp("", "lmx-regcfg-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmpCfg)
+	if err := os.WriteFile(filepath.Join(tmpCfg, "config.json"), []byte(`{"auths":{}}`), 0o600); err != nil {
+		return err
+	}
 
 	env := append(os.Environ(), "DOCKER_CONFIG="+tmpCfg)
+	if creds == nil {
+		return fn(env)
+	}
 	loginArgs := []string{"login", "--username", creds.Username, "--password-stdin"}
 	if creds.RegistryHost != "" && creds.RegistryHost != "docker.io" && creds.RegistryHost != "index.docker.io" {
 		loginArgs = append(loginArgs, creds.RegistryHost)
@@ -83,6 +87,14 @@ func pullDockerImageWithRegistryAuth(ctx context.Context, image string, creds *c
 }
 
 func commitAndPushContainerSnapshot(ctx context.Context, containerID, repo string, creds *computeRegistryCreds) (string, error) {
+	if creds == nil {
+		return "", fmt.Errorf("snapshot push requires saved renter registry credentials (run `lmx compute registry add` first)")
+	}
+	// Security ("rental -> host" isolation): never allow a renter snapshot to overwrite or delete an existing
+	// image tag cached on the host machine (e.g. `ubuntu:24.04` or `tenstorrent-metal-r1` or private host builds)!
+	if exec.Command("docker", "image", "inspect", repo).Run() == nil {
+		return "", fmt.Errorf("refusing to overwrite existing image tag %q on host; push to a new unique tag", repo)
+	}
 	commitOut, err := exec.CommandContext(ctx, "docker", "commit", containerID, repo).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("docker commit failed: %v (%s)", err, lastBytes(strings.TrimSpace(string(commitOut)), 240))
