@@ -678,7 +678,16 @@ func fetchJSONContext(ctx context.Context, method, rawURL, key string, body any)
 		case 409:
 			if matrixEndpoint {
 				hints = append(hints, "This benchmark report was already uploaded. Run `lmx speed-test matrix submissions list` to find it.")
-			} else if !computeEndpoint {
+			} else if computeEndpoint {
+				if obj, ok := parsed.(map[string]any); ok {
+					if retryHint, ok := obj["retryHintCli"].(string); ok && strings.TrimSpace(retryHint) != "" {
+						hints = append(hints, "Join the $0/hr waitlist queue: "+strings.TrimSpace(retryHint))
+					}
+					if apiCode, ok := obj["code"].(string); ok && (apiCode == "race_lost_gpu_just_claimed" || apiCode == "machine_busy") {
+						hints = append(hints, "List other available online machines: lmx compute ls --online")
+					}
+				}
+			} else {
 				hints = append(hints, "Choose a different suite slug; this one already exists.")
 			}
 		case 422:
@@ -693,6 +702,12 @@ func fetchJSONContext(ctx context.Context, method, rawURL, key string, body any)
 		code := "api_error"
 		if res.StatusCode == http.StatusUpgradeRequired {
 			code = "cli_upgrade_required"
+		} else if computeEndpoint && res.StatusCode == http.StatusConflict {
+			if obj, ok := parsed.(map[string]any); ok {
+				if apiCode, ok := obj["code"].(string); ok && (apiCode == "race_lost_gpu_just_claimed" || apiCode == "machine_busy") {
+					code = apiCode
+				}
+			}
 		}
 		// res.Status already starts with the numeric code ("409 Conflict").
 		return nil, cliError{code, fmt.Sprintf("%s: %s", res.Status, apiMessage(parsed, string(text))), hints, parsed}

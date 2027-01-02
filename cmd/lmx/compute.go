@@ -251,6 +251,8 @@ func handleComputeSessions(args cliArgs) error {
 		Sessions []struct {
 			ID            string  `json:"id"`
 			Status        string  `json:"status"`
+			QueuePosition *int    `json:"queuePosition"`
+			QueuedTotal   *int    `json:"queuedTotal"`
 			DockerImage   string  `json:"dockerImage"`
 			SSHCommand    string  `json:"sshCommand"`
 			BilledSeconds int     `json:"billedSeconds"`
@@ -263,7 +265,15 @@ func handleComputeSessions(args cliArgs) error {
 		return nil
 	}
 	for _, s := range resp.Sessions {
-		fmt.Printf("%s  %-12s  $%.4f (%ds)  %s\n", s.ID, s.Status, s.ChargedUSD, s.BilledSeconds, s.DockerImage)
+		statusCol := s.Status
+		if s.Status == "QUEUED" && s.QueuePosition != nil {
+			if s.QueuedTotal != nil && *s.QueuedTotal > 1 {
+				statusCol = fmt.Sprintf("QUEUED(#%d/%d)", *s.QueuePosition, *s.QueuedTotal)
+			} else {
+				statusCol = fmt.Sprintf("QUEUED(#%d)", *s.QueuePosition)
+			}
+		}
+		fmt.Printf("%s  %-12s  $%.4f (%ds)  %s\n", s.ID, statusCol, s.ChargedUSD, s.BilledSeconds, s.DockerImage)
 		if s.SSHCommand != "" {
 			fmt.Printf("  %s\n", s.SSHCommand)
 		}
@@ -389,8 +399,11 @@ func handleComputeStatus(args cliArgs) error {
 			SSHCommand    string            `json:"sshCommand"`
 			WebURLs       map[string]string `json:"webUrls"`
 			FailureReason string            `json:"failureReason"`
-			BilledSeconds int               `json:"billedSeconds"`
-			ChargedUSD    float64           `json:"chargedUsd"`
+			BilledSeconds  int               `json:"billedSeconds"`
+			ChargedUSD     float64           `json:"chargedUsd"`
+			QueuePosition  *int              `json:"queuePosition"`
+			QueuedTotal    *int              `json:"queuedTotal"`
+			QueueExpiresAt string            `json:"queueExpiresAt"`
 
 			SavingSince         string          `json:"savingSince"`
 			Transfer            *transferReport `json:"transfer"`
@@ -404,6 +417,21 @@ func handleComputeStatus(args cliArgs) error {
 	_ = json.Unmarshal(raw, &out)
 	s := out.Session
 	fmt.Printf("Session:  %s\nStatus:   %s\nImage:    %s\nBilled:   $%.4f (%ds)\n", s.ID, s.Status, s.DockerImage, s.ChargedUSD, s.BilledSeconds)
+	if s.Status == "QUEUED" {
+		posText := "waiting"
+		if s.QueuePosition != nil {
+			if s.QueuedTotal != nil && *s.QueuedTotal > 1 {
+				posText = fmt.Sprintf("#%d of %d in line", *s.QueuePosition, *s.QueuedTotal)
+			} else {
+				posText = fmt.Sprintf("#%d in line", *s.QueuePosition)
+			}
+		}
+		expText := ""
+		if s.QueueExpiresAt != "" {
+			expText = ", expires " + s.QueueExpiresAt
+		}
+		fmt.Printf("Queue:    %s ($0.00/hr while waiting%s)\n", posText, expText)
+	}
 	if s.Transfer != nil {
 		fmt.Printf("Volume:   %s\n", s.Transfer)
 	} else if s.SavingSince != "" {
@@ -432,7 +460,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 	deadline := time.Now().Add(timeout)
 	idFlags := resolveSSHIdentityFlags(args)
 	printer := transferPrinter{json: hasFlag(args, "json")}
-	announcedQueued := false
+	lastAnnouncedPos := -1
 
 	for time.Now().Before(deadline) {
 		parsed, err := fetchJSON("GET", endpoint, key, nil)
@@ -446,6 +474,8 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 					SSHHostPublicKey string `json:"sshHostPublicKey"`
 					FailureReason    string `json:"failureReason"`
 					QueueExpiresAt   string `json:"queueExpiresAt"`
+					QueuePosition    *int   `json:"queuePosition"`
+					QueuedTotal      *int   `json:"queuedTotal"`
 
 					Transfer *transferReport `json:"transfer"`
 				} `json:"session"`
@@ -454,9 +484,21 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 			printer.print(out.Session.Transfer)
 			switch out.Session.Status {
 			case "QUEUED":
-				if !announcedQueued && !hasFlag(args, "json") {
-					announcedQueued = true
-					fmt.Fprintf(os.Stderr, "Session %s is QUEUED ($0/hr while waiting for free GPU on host)...\n", sessionID)
+				curPos := 0
+				if out.Session.QueuePosition != nil {
+					curPos = *out.Session.QueuePosition
+				}
+				if curPos != lastAnnouncedPos && !hasFlag(args, "json") {
+					lastAnnouncedPos = curPos
+					if curPos > 0 {
+						if out.Session.QueuedTotal != nil && *out.Session.QueuedTotal > 1 {
+							fmt.Fprintf(os.Stderr, "Session %s is QUEUED (#%d of %d in line, $0/hr while waiting for free GPU on host)...\n", sessionID, curPos, *out.Session.QueuedTotal)
+						} else {
+							fmt.Fprintf(os.Stderr, "Session %s is QUEUED (#%d in line, $0/hr while waiting for free GPU on host)...\n", sessionID, curPos)
+						}
+					} else {
+						fmt.Fprintf(os.Stderr, "Session %s is QUEUED ($0/hr while waiting for free GPU on host)...\n", sessionID)
+					}
 				}
 			case "FAILED", "STOPPED":
 				reason := firstNonEmpty(out.Session.FailureReason, strings.ToLower(out.Session.Status))
@@ -594,9 +636,12 @@ func handleComputeLaunch(args cliArgs) error {
 	raw, _ := json.Marshal(parsed)
 	var out struct {
 		Session struct {
-			ID         string `json:"id"`
-			Status     string `json:"status"`
-			SSHCommand string `json:"sshCommand"`
+			ID             string `json:"id"`
+			Status         string `json:"status"`
+			SSHCommand     string `json:"sshCommand"`
+			QueuePosition  *int   `json:"queuePosition"`
+			QueuedTotal    *int   `json:"queuedTotal"`
+			QueueExpiresAt string `json:"queueExpiresAt"`
 		} `json:"session"`
 	}
 	_ = json.Unmarshal(raw, &out)
@@ -627,7 +672,19 @@ func handleComputeLaunch(args cliArgs) error {
 		printJSON(args, parsed)
 		return nil
 	}
-	fmt.Printf("Launched compute session %s (status: %s)\n", out.Session.ID, out.Session.Status)
+	if out.Session.Status == "QUEUED" {
+		posLabel := ""
+		if out.Session.QueuePosition != nil {
+			if out.Session.QueuedTotal != nil && *out.Session.QueuedTotal > 1 {
+				posLabel = fmt.Sprintf(", #%d of %d in line", *out.Session.QueuePosition, *out.Session.QueuedTotal)
+			} else {
+				posLabel = fmt.Sprintf(", #%d in line", *out.Session.QueuePosition)
+			}
+		}
+		fmt.Printf("Queued compute session %s (status: QUEUED%s — $0.00/hr while waiting)\n", out.Session.ID, posLabel)
+	} else {
+		fmt.Printf("Launched compute session %s (status: %s)\n", out.Session.ID, out.Session.Status)
+	}
 	if volID := opt(args, "volume"); volID != "" && !hasFlag(args, "volume-ro") {
 		fmt.Printf("Note: /workspace is backed by portable volume %s and auto-syncs to S3 on stop.\n", volID)
 	} else {

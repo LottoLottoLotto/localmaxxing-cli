@@ -110,3 +110,38 @@ func TestCompute409NoSuiteSlugHint(t *testing.T) {
 		}
 	}
 }
+
+func TestCompute409RaceLostTransparency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{
+			"error":"Just missed it — another renter claimed the last available GPU 0.4s ago. You were not charged ($0.00).",
+			"code":"race_lost_gpu_just_claimed",
+			"raceLost":true,
+			"lastClaimedAgoMs":380,
+			"chargedUsd":0,
+			"queuedAheadCount":1,
+			"retryHintCli":"lmx compute launch m_123 --queue 60"
+		}`))
+	}))
+	defer srv.Close()
+	_, err := fetchJSON("POST", srv.URL+"/api/compute/sessions", "bhk_test", map[string]any{"machineId": "m_123"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	ce, ok := err.(cliError)
+	if !ok {
+		t.Fatalf("expected cliError, got %T", err)
+	}
+	if ce.Code != "race_lost_gpu_just_claimed" {
+		t.Fatalf("expected race_lost_gpu_just_claimed code, got %q", ce.Code)
+	}
+	if !strings.Contains(ce.Message, "0.4s ago") || !strings.Contains(ce.Message, "$0.00") {
+		t.Fatalf("expected race-loss timing and $0.00 confirmation in message, got %q", ce.Message)
+	}
+	joinedHints := strings.Join(ce.Hints, " | ")
+	if !strings.Contains(joinedHints, "lmx compute launch m_123 --queue 60") || !strings.Contains(joinedHints, "lmx compute ls --online") {
+		t.Fatalf("expected waitlist & online listing hints, got %q", joinedHints)
+	}
+}
