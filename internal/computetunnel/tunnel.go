@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -666,9 +667,25 @@ type Client struct {
 	ProxyDomain string
 	Ports       map[int]int // containerPort -> public TCP port on relay; empty when it opens none
 
-	cancel context.CancelFunc
-	ymux   *yamux.Session
-	done   chan struct{}
+	cancel           context.CancelFunc
+	ymux             *yamux.Session
+	done             chan struct{}
+	activeStreams    atomic.Int64
+	lastActivityUnix atomic.Int64
+}
+
+func (c *Client) ActiveStreams() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.activeStreams.Load()
+}
+
+func (c *Client) LastActivityUnix() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastActivityUnix.Load()
 }
 
 // DialOptions configures a host-side reverse tunnel connection to lmx-relay.
@@ -793,7 +810,15 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 			if err != nil {
 				return
 			}
-			go handleHostStream(stream, targetsCopy)
+			go func(st net.Conn) {
+				c.activeStreams.Add(1)
+				c.lastActivityUnix.Store(time.Now().Unix())
+				defer func() {
+					c.activeStreams.Add(-1)
+					c.lastActivityUnix.Store(time.Now().Unix())
+				}()
+				handleHostStream(&activityTrackingConn{Conn: st, lastUnix: &c.lastActivityUnix}, targetsCopy)
+			}(stream)
 		}
 	}()
 
@@ -850,6 +875,27 @@ func pipeConns(a, b net.Conn) {
 	go copyHalf(a, b)
 	go copyHalf(b, a)
 	wg.Wait()
+}
+
+type activityTrackingConn struct {
+	net.Conn
+	lastUnix *atomic.Int64
+}
+
+func (a *activityTrackingConn) Read(p []byte) (int, error) {
+	n, err := a.Conn.Read(p)
+	if n > 0 && a.lastUnix != nil {
+		a.lastUnix.Store(time.Now().Unix())
+	}
+	return n, err
+}
+
+func (a *activityTrackingConn) Write(p []byte) (int, error) {
+	n, err := a.Conn.Write(p)
+	if n > 0 && a.lastUnix != nil {
+		a.lastUnix.Store(time.Now().Unix())
+	}
+	return n, err
 }
 
 func parsePortsHeader(raw string) ([]int, error) {

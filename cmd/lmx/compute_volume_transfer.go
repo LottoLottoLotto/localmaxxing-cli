@@ -441,7 +441,7 @@ type workspaceArchive struct {
 // openWorkspaceArchive starts tar. live is a workspace still in use, where files changing meanwhile are fine.
 func openWorkspaceArchive(image, sessionID string, live bool) (*workspaceArchive, error) {
 	archive := &workspaceArchive{name: "lmx-save-" + sessionID + "-" + randomHex16()[:8], live: live}
-	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "-S", "-cf", "-", "-C", "/workspace", ".")...)
+	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "--exclude=./lost+found", "-S", "-cf", "-", "-C", "/workspace", ".")...)
 	archive.cmd.Stderr = &archive.stderr
 	var err error
 	if archive.stdout, err = archive.cmd.StdoutPipe(); err != nil {
@@ -501,8 +501,27 @@ func stoppedWorkspaceBytes(image, sessionID string) int64 {
 	return n * 1024
 }
 
-// saveWorkspace uploads a session's /workspace to its volume once.
+// saveWorkspace uploads a session's /workspace to its volume once (using content-addressed 16 MiB delta
+// chunks when supported by the server, or falling back to a monolithic .tar.gz multipart upload).
 func saveWorkspace(ctx context.Context, uploader volumeUploader, image string, live bool, minBytes int64) (volumeArchive, error) {
+	if minBytes == 0 {
+		deltaArch, err := openWorkspaceArchive(image, uploader.sessionID, live)
+		if err != nil {
+			return volumeArchive{}, err
+		}
+		stopDelta := context.AfterFunc(ctx, deltaArch.stop)
+		saved, deltaErr := saveTarStreamDelta(ctx, uploader, deltaArch)
+		stopDelta()
+		_ = deltaArch.Close()
+		if deltaErr == nil {
+			fmt.Printf("[volume] delta sync session %s: %d new chunk(s) (%0.2f MiB sent), %d reused chunk(s)\n",
+				uploader.sessionID, saved.UploadedBlobs, float64(saved.UploadedBytes)/(1<<20), saved.ReusedBlobs)
+			return volumeArchive{SizeBytes: saved.SizeBytes, SHA256: saved.SHA256}, nil
+		}
+		if !errors.Is(deltaErr, errDeltaUnsupported) {
+			return volumeArchive{}, deltaErr
+		}
+	}
 	archive, err := openWorkspaceArchive(image, uploader.sessionID, live)
 	if err != nil {
 		return volumeArchive{}, err
@@ -576,6 +595,12 @@ func restoreWorkspace(ctx context.Context, image, sessionID string, spec *comput
 	}
 	if spec.Error != "" {
 		return fmt.Errorf("volume restore unavailable: %s", spec.Error)
+	}
+	if spec.DeltaRestore != nil {
+		if free := hostFreeDiskBytes(); free > 0 && spec.SizeBytes > 0 && free < spec.SizeBytes+2<<30 {
+			return fmt.Errorf("the volume takes at least %d GiB and the host has %d GiB free", spec.SizeBytes>>30, free>>30)
+		}
+		return restoreWorkspaceDelta(ctx, image, sessionID, spec.DeltaRestore, progress)
 	}
 	if spec.DownloadURL == "" || spec.SizeBytes <= 0 {
 		return nil

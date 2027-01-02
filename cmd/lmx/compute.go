@@ -476,6 +476,13 @@ func handleComputeLaunch(args cliArgs) error {
 			body["volumeReadOnly"] = true
 		}
 	}
+	if idleOpt := opt(args, "idle-timeout"); idleOpt != "" {
+		n, err := strconv.Atoi(idleOpt)
+		if err != nil || n < 1 || n > 1440 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --idle-timeout %q (must be integer minutes 1-1440)", idleOpt), nil, nil}
+		}
+		body["idleTimeoutMinutes"] = n
+	}
 	if hasFlag(args, "accept-export-terms") {
 		body["exportControlAttested"] = true
 	}
@@ -888,6 +895,9 @@ type detectedHostSpecs struct {
 	VRAMGb               int
 	AcceleratorType      string
 	DriverVersion        string
+	PCIeGen              int
+	PCIeWidth            int
+	DetectedGPUs         []map[string]any
 	TotalBoxAccelerators int
 	CPUCores             int
 	RAMGb                int
@@ -1092,35 +1102,61 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 		specs.GPUCount = len(ttNodes)
 		specs.VRAMGb = max(1, totalGb)
 		specs.AcceleratorType = "tenstorrent"
+		perCardGb := max(1, totalGb/max(1, len(ttNodes)))
+		cards := make([]map[string]any, 0, len(ttNodes))
+		for range len(ttNodes) {
+			cards = append(cards, map[string]any{"name": model, "vramGb": perCardGb})
+		}
+		specs.DetectedGPUs = cards
 		return true
 	}
 
 	detectCUDA := func() bool {
-		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
+		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits").Output()
 		if err != nil {
-			out, err = exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+			out, err = exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
 			if err != nil {
-				return false
+				out, err = exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+				if err != nil {
+					return false
+				}
 			}
 		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		var totalMB int
 		var name, driverVer string
+		var minGen, minWidth int
+		var cards []map[string]any
 		count := 0
 		for _, line := range lines {
 			parts := strings.Split(line, ",")
 			if len(parts) < 2 {
 				continue
 			}
+			cardName := strings.TrimSpace(parts[0])
 			if name == "" {
-				name = strings.TrimSpace(parts[0])
+				name = cardName
 			}
+			var cardMB int
 			if mb, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
+				cardMB = mb
 				totalMB += mb
 			}
 			if driverVer == "" && len(parts) >= 3 {
 				driverVer = strings.TrimSpace(parts[2])
 			}
+			if len(parts) >= 5 {
+				if g, err := strconv.Atoi(strings.TrimSpace(parts[3])); err == nil && g > 0 && (minGen == 0 || g < minGen) {
+					minGen = g
+				}
+				if w, err := strconv.Atoi(strings.TrimSpace(parts[4])); err == nil && w > 0 && (minWidth == 0 || w < minWidth) {
+					minWidth = w
+				}
+			}
+			cards = append(cards, map[string]any{
+				"name":   cardName,
+				"vramGb": max(1, (cardMB+512)/1024),
+			})
 			count++
 		}
 		if count > 0 && name != "" {
@@ -1129,6 +1165,9 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 			specs.VRAMGb = max(1, (totalMB+512)/1024)
 			specs.AcceleratorType = "cuda"
 			specs.DriverVersion = driverVer
+			specs.PCIeGen = minGen
+			specs.PCIeWidth = minWidth
+			specs.DetectedGPUs = cards
 			return true
 		}
 		return false
@@ -1158,9 +1197,14 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 }
 
 const (
-	computeBridgeName    = "lmx-compute"
-	computeBridgeIfName  = "lmx-compute0"
+	computeBridgeName   = "lmx-compute"
+	computeBridgeIfName = "lmx-compute0"
+)
+
+var (
 	computeWorkspaceRoot = "/tmp/lmx-compute-workspaces"
+	// Store sparse loopback .ext4 disk images on persistent disk (/var/tmp), never RAM-backed /tmp tmpfs.
+	computeDiskImageRoot = "/var/tmp/lmx-compute-disks"
 )
 
 // allocatablePodResources reserves host OS headroom and, on hybrid multi-accelerator boxes
@@ -1441,6 +1485,26 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	if specs.DriverVersion != "" {
 		res["driverVersion"] = specs.DriverVersion
 	}
+	if specs.PCIeGen > 0 {
+		res["pcieGen"] = specs.PCIeGen
+	}
+	if specs.PCIeWidth > 0 {
+		res["pcieWidth"] = specs.PCIeWidth
+	}
+	hwClass := "DISCRETE_GPU"
+	if specs.AcceleratorType == "cpu" {
+		hwClass = "CPU_ONLY"
+	} else if specs.AcceleratorType == "metal" {
+		hwClass = "UNIFIED"
+	}
+	hwReport := map[string]any{
+		"hwClass": hwClass,
+		"ramGb":   specs.RAMGb,
+	}
+	if len(specs.DetectedGPUs) > 0 {
+		hwReport["gpus"] = specs.DetectedGPUs
+	}
+	res["hardwareReport"] = hwReport
 	if specs.AcceleratorType == "tenstorrent" {
 		res["hugepagesGb"] = hostHugepagesKb() / (1024 * 1024)
 		res["deviceInUseOnHost"] = tenstorrentDevicesInUseOnHost()
@@ -2246,6 +2310,7 @@ type computeStartOpts struct {
 	RAMGb           int
 	ShmGb           int
 	DiskGb          int
+	HFCacheHubDir   string
 	VolumeRestore   *computeVolumeRestoreSpec
 	// Progress follows the restore.
 	Progress *transferProgress
@@ -2256,6 +2321,8 @@ type computeStartOpts struct {
 type computeStartedPod struct {
 	ContainerID        string
 	WebURLs            map[string]string
+	WebTerminalToken   string
+	WebTerminalURL     string
 	HostPorts          map[int]int
 	SSHHostFingerprint string
 	SSHHostPublicKey   string
@@ -2334,22 +2401,22 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	if err := os.MkdirAll(computeWorkspaceRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create compute state dir: %w", err)
 	}
-	// Use a Docker named volume for /workspace so `docker volume rm -f` cleanly wipes
-	// root-owned files created inside the container without requiring sudo on the host.
+	// Use a kernel-enforced loopback ext4 volume on Linux (exact ENOSPC disk quota without polling lag),
+	// falling back to a standard Docker named volume when loopback mounting is unavailable.
 	volName := "lmx-ws-" + o.SessionID
-	if out, err := exec.Command("docker", "volume", "create", volName).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("create workspace volume: %v (%s)", err, strings.TrimSpace(string(out)))
+	if err := createWorkspaceVolume(o.SessionID, o.DockerImage, o.DiskGb); err != nil {
+		return nil, err
 	}
 	if o.VolumeRestore != nil {
 		if err := restoreWorkspace(ctx, o.DockerImage, o.SessionID, o.VolumeRestore, o.Progress); err != nil {
-			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+			removeWorkspaceVolume(o.SessionID)
 			return nil, err
 		}
 	}
 	// Write authorized_keys to a host-owned file mounted read-only (ZERO shell interpolation of sshPubKey!).
 	authKeyFile := filepath.Join(computeWorkspaceRoot, o.SessionID+".authorized_keys")
 	if err := os.WriteFile(authKeyFile, []byte(strings.TrimSpace(o.SSHPubKey)+"\n"), 0o600); err != nil {
-		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		removeWorkspaceVolume(o.SessionID)
 		return nil, fmt.Errorf("write authorized_keys: %w", err)
 	}
 
@@ -2359,7 +2426,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	_ = os.Remove(hostKeyFile)
 	_ = os.Remove(hostKeyFile + ".pub")
 	if out, genErr := exec.Command("ssh-keygen", "-t", "ed25519", "-q", "-N", "", "-C", "lmx-pod", "-f", hostKeyFile).CombinedOutput(); genErr != nil {
-		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		removeWorkspaceVolume(o.SessionID)
 		_ = os.Remove(authKeyFile)
 		return nil, fmt.Errorf("generate pod ssh host key: %v (%s)", genErr, strings.TrimSpace(string(out)))
 	}
@@ -2395,13 +2462,19 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	if strings.TrimSpace(o.OnStartScript) != "" {
 		onStartFile = filepath.Join(computeWorkspaceRoot, o.SessionID+".onstart.sh")
 		if err := os.WriteFile(onStartFile, []byte("#!/bin/sh\n"+o.OnStartScript+"\n"), 0o700); err != nil {
-			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+			removeWorkspaceVolume(o.SessionID)
 			_ = os.Remove(authKeyFile)
 			_ = os.Remove(hostKeyFile)
 			_ = os.Remove(hostKeyFile + ".pub")
 			return nil, fmt.Errorf("write onstart script: %w", err)
 		}
 		onStartCmd = "nohup sh /etc/lmx_onstart.sh >/var/log/lmx-onstart.log 2>&1 & "
+	}
+
+	webTermScript, webTermTokFile, webTermTok, _ := writePodWebTerminal(o.SessionID)
+	webTermCmd := ""
+	if webTermScript != "" && webTermTokFile != "" {
+		webTermCmd = "if command -v python3 >/dev/null 2>&1; then nohup python3 /etc/lmx_webterm.py >/var/log/lmx-webterm.log 2>&1 & fi ; "
 	}
 
 	containerName := "lmx-compute-" + o.SessionID
@@ -2426,9 +2499,11 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"grep -q 'cd /workspace' /root/.profile 2>/dev/null || printf '\\n[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh\\ncd /workspace 2>/dev/null || true\\n' >> /root/.profile && " +
 		"(command -v sshd >/dev/null 2>&1 || (echo '[lmx] installing openssh-server...' >&2 && apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1)) && " +
 		"install -m 600 /etc/ssh/lmx_host_ed25519_key_src /etc/ssh/lmx_host_ed25519_key && " +
+		hfCacheBootSnippet() +
 		"KEX_LIST=$(/usr/sbin/sshd -Q kex 2>/dev/null | grep -E '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\\.com)?|curve25519-sha256(@libssh\\.org)?|ecdh-sha2-nistp384|ecdh-sha2-nistp521)$' | paste -sd, -) && " +
 		"KEX_OPT=\"\" && [ -n \"$KEX_LIST\" ] && KEX_OPT=\"-o KexAlgorithms=$KEX_LIST\" ; " +
 		jupyterCmd +
+		webTermCmd +
 		"if [ -x /opt/lmx/start.sh ]; then nohup /opt/lmx/start.sh >/var/log/lmx-start.log 2>&1 & fi ; " +
 		onStartCmd +
 		"exec /usr/sbin/sshd -D -e -h /etc/ssh/lmx_host_ed25519_key $KEX_OPT -o PermitRootLogin=prohibit-password -o PasswordAuthentication=no -o StrictModes=no -o AuthorizedKeysFile=/etc/ssh/lmx_authorized_keys"
@@ -2440,7 +2515,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	reservedPorts := map[int]bool{}
 	localSSHPort, err := pickFreeHostPort(o.SSHPort+o.PortSlot, o.BindLocalOnly, reservedPorts)
 	if err != nil {
-		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		removeWorkspaceVolume(o.SessionID)
 		_ = os.Remove(authKeyFile)
 		_ = os.Remove(hostKeyFile)
 		_ = os.Remove(hostKeyFile + ".pub")
@@ -2493,13 +2568,19 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
 	}
+	if o.HFCacheHubDir != "" {
+		dockerArgs = append(dockerArgs, "-v", o.HFCacheHubDir+":/opt/lmx_hf_hub:ro")
+	}
+	if webTermScript != "" && webTermTokFile != "" {
+		dockerArgs = append(dockerArgs, "-v", webTermScript+":/etc/lmx_webterm.py:ro", "-v", webTermTokFile+":/etc/lmx_webterm.tok:ro")
+	}
 	for name, threads := range podThreadVars(o.CPUCores, len(o.GPUIndices), o.EnvVars, imageEnvNames(o.DockerImage)) {
 		dockerArgs = append(dockerArgs, "-e", name+"="+threads)
 	}
 	if len(o.EnvVars) > 0 {
 		envFile, err := writePodEnvFile(o.SessionID, o.EnvVars)
 		if err != nil {
-			_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+			removeWorkspaceVolume(o.SessionID)
 			return nil, err
 		}
 		defer os.Remove(envFile)
@@ -2510,6 +2591,15 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		accelPortOffset = 50
 	}
 	webURLs := map[string]string{}
+	webTerminalURL := ""
+	if webTermScript != "" && webTermTok != "" {
+		if wtHostPort, wtErr := pickFreeHostPort(27681+accelPortOffset+o.PortSlot*100, o.BindLocalOnly, reservedPorts); wtErr == nil {
+			hostPorts[computeWebTermPort] = wtHostPort
+			dockerArgs = append(dockerArgs, "-p", fmt.Sprintf("%s%d:%d", bindPrefix, wtHostPort, computeWebTermPort))
+			pubHost := firstNonEmpty(o.PublicHost, "127.0.0.1")
+			webTerminalURL = fmt.Sprintf("http://%s:%d/?token=%s", pubHost, wtHostPort, webTermTok)
+		}
+	}
 	for _, p := range o.ExposedPorts {
 		if p == 22 || p < 1024 || p > 60000 {
 			continue
@@ -2583,10 +2673,16 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
+		removeWorkspaceVolume(o.SessionID)
 		_ = os.Remove(authKeyFile)
 		_ = os.Remove(hostKeyFile)
 		_ = os.Remove(hostKeyFile + ".pub")
+		if webTermScript != "" {
+			_ = os.Remove(webTermScript)
+		}
+		if webTermTokFile != "" {
+			_ = os.Remove(webTermTokFile)
+		}
 		for _, hd := range mountedHugeDirs {
 			_ = os.RemoveAll(hd)
 		}
@@ -2595,6 +2691,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	return &computeStartedPod{
 		ContainerID:        strings.TrimSpace(stdout.String()),
 		WebURLs:            webURLs,
+		WebTerminalToken:   webTermTok,
+		WebTerminalURL:     webTerminalURL,
 		HostPorts:          hostPorts,
 		SSHHostFingerprint: hostFP,
 		SSHHostPublicKey:   hostPubKey,
@@ -2896,12 +2994,14 @@ func stopComputeContainer(containerID, sessionID string) {
 		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
 			_ = os.RemoveAll(filepath.Join(hp, "lmx-ws-"+sessionID))
 		}
-		_ = exec.Command("docker", "volume", "rm", "-f", "lmx-ws-"+sessionID).Run()
+		removeWorkspaceVolume(sessionID)
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".authorized_keys"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".onstart.sh"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".env"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519"))
 		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".host_ed25519.pub"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".webterm.py"))
+		_ = os.Remove(filepath.Join(computeWorkspaceRoot, sessionID+".webterm.tok"))
 	}
 }
 
@@ -3092,6 +3192,9 @@ func handleComputeHost(args cliArgs) error {
 		save       *transferProgress
 		// workspaceBytes is what /workspace held when it was last measured.
 		workspaceBytes int64
+		gpuIndices     []int
+		lastActiveAt   time.Time
+		lastTunnelUnix int64
 	}
 	// All of this belongs to this goroutine. Pod starts and volume saves take minutes to hours and run in
 	// their own, which hand back what is to be done about the result as an event.
@@ -3351,16 +3454,22 @@ func handleComputeHost(args cliArgs) error {
 		if len(starting) > 0 {
 			hbBody["preparing"] = slices.Collect(maps.Keys(starting))
 		}
-		if gpuTel, maxTempC := collectLocalGPUTelemetry(specs.AcceleratorType); len(gpuTel) > 0 {
+		var gpuTel []map[string]any
+		var maxTempC float64
+		if gpuTel, maxTempC = collectLocalGPUTelemetry(specs.AcceleratorType); len(gpuTel) > 0 {
 			hbBody["gpuTelemetry"] = gpuTel
 			if maxTempLimit > 0 && maxTempC >= float64(maxTempLimit) {
 				fmt.Fprintf(os.Stderr, "[thermal-guard] GPU temperature %.0f°C >= %d°C threshold; auto-draining new bookings!\n", maxTempC, maxTempLimit)
 				hbBody["thermalDrain"] = true
 			}
 		}
+		hfCacheHubDir, cachedHFModels := discoverHostHFCache(opt(args, "hf-cache"), hasFlag(args, "no-hf-cache"))
 		// Run periodic re-validation probe (firewall, Docker, GPU, disk, download Mbps) on startup and every 15 minutes.
 		if lastProbeAt.IsZero() || time.Since(lastProbeAt) >= 15*time.Minute {
 			cachedChecks = runHostVerificationChecks(specs)
+			if len(cachedHFModels) > 0 {
+				cachedChecks["cachedModels"] = cachedHFModels
+			}
 			if mbps := measureOutboundMbps(); mbps > 0 {
 				cachedNetDownMbps = mbps
 			}
@@ -3419,10 +3528,41 @@ func handleComputeHost(args cliArgs) error {
 			}
 		}
 		workspaces := map[string]int64{}
+		idleSeconds := map[string]int64{}
+		nowTick := time.Now()
 		for sid, pod := range activePods {
 			report(sid, pod.save)
 			if pod.volumeID != "" && pod.workspaceBytes > 0 {
 				workspaces[sid] = pod.workspaceBytes
+			}
+			if !pod.ended {
+				if pod.lastActiveAt.IsZero() {
+					pod.lastActiveAt = nowTick
+				}
+				activeNow := false
+				if pod.tunnel != nil {
+					tUnix := pod.tunnel.LastActivityUnix()
+					if pod.tunnel.ActiveStreams() > 0 || (tUnix > 0 && tUnix != pod.lastTunnelUnix) {
+						activeNow = true
+						pod.lastTunnelUnix = tUnix
+					}
+				}
+				if !activeNow && len(gpuTel) > 0 {
+					for _, item := range gpuTel {
+						idxF, _ := item["index"].(int)
+						if len(pod.gpuIndices) > 0 && !slices.Contains(pod.gpuIndices, idxF) {
+							continue
+						}
+						if util, ok := item["utilPct"].(float64); ok && util >= 3.0 {
+							activeNow = true
+							break
+						}
+					}
+				}
+				if activeNow {
+					pod.lastActiveAt = nowTick
+				}
+				idleSeconds[sid] = max(0, int64(nowTick.Sub(pod.lastActiveAt).Seconds()))
 			}
 		}
 		for sid, pod := range starting {
@@ -3431,6 +3571,9 @@ func handleComputeHost(args cliArgs) error {
 		hbBody["transfers"] = transfers
 		if len(workspaces) > 0 {
 			hbBody["workspaceBytes"] = workspaces
+		}
+		if len(idleSeconds) > 0 {
+			hbBody["idleSeconds"] = idleSeconds
 		}
 		asked := time.Now()
 		res, err := sendHeartbeat(hbBody)
@@ -3581,6 +3724,7 @@ func handleComputeHost(args cliArgs) error {
 							RAMGb:           podRAM,
 							ShmGb:           podShm,
 							DiskGb:          diskReq,
+							HFCacheHubDir:   hfCacheHubDir,
 							VolumeRestore:   volRestore,
 							SaveVolumeID:    saveVolumeID,
 							Progress:        restoring,
@@ -3591,6 +3735,7 @@ func handleComputeHost(args cliArgs) error {
 						}
 						cid := started.ContainerID
 						webURLs := started.WebURLs
+						webTerminalURL := started.WebTerminalURL
 						hostPorts := started.HostPorts
 						localSSHPort := hostPorts[22]
 						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
@@ -3638,6 +3783,13 @@ func handleComputeHost(args cliArgs) error {
 									}
 								}
 							}
+							if started.WebTerminalToken != "" && hostPorts[computeWebTermPort] > 0 {
+								if tun.ProxyDomain != "" {
+									webTerminalURL = fmt.Sprintf("https://%s-%s-%d.%s/?token=%s", strings.ToLower(sid), proxyToken, computeWebTermPort, tun.ProxyDomain, started.WebTerminalToken)
+								} else if pubWT, ok := tun.Ports[computeWebTermPort]; ok {
+									webTerminalURL = fmt.Sprintf("http://%s:%d/?token=%s", tun.PublicHost, pubWT, started.WebTerminalToken)
+								}
+							}
 							fmt.Printf("[tunnel] NAT reverse tunnel active via %s (ports: %v)\n", tun.PublicHost, tun.Ports)
 						}
 						hostFP := firstNonEmpty(started.SSHHostFingerprint, readContainerSSHFingerprint(cid))
@@ -3655,6 +3807,8 @@ func handleComputeHost(args cliArgs) error {
 							diskLimitBytes: int64(diskReq) * 1024 * 1024 * 1024,
 							leaseExpiresAt: time.Now().Add(5 * time.Minute),
 							volumeID:       saveVolumeID,
+							gpuIndices:     gpuIndices,
+							lastActiveAt:   time.Now(),
 						}
 						fmt.Printf("[running] session %s -> container %s (ssh -p %d root@%s)\n", sid, cid[:min(12, len(cid))], pubSSHPort, hostAddr)
 						update := map[string]any{
@@ -3672,6 +3826,9 @@ func handleComputeHost(args cliArgs) error {
 						}
 						if len(webURLs) > 0 {
 							update["webUrls"] = webURLs
+						}
+						if webTerminalURL != "" {
+							update["webTerminalUrl"] = webTerminalURL
 						}
 						if tail := collectContainerLogsTail(cid); tail != "" {
 							update["logsTail"] = tail

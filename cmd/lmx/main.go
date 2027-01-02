@@ -12948,6 +12948,18 @@ var usageExamples = []string{
 	`lmx rent connect <listingId> --port 8000`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --dry-run`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --source qwen3-0.6b=unsloth/Qwen3-0.6B-GGUF@<commit>`,
+	`lmx compute ls --online`,
+	`lmx compute launch <machineId> --template pytorch-cuda --disk-gb 40 --idle-timeout 30 --volume <volumeId> --wait`,
+	`lmx compute sessions`,
+	`lmx compute ssh <sessionId>`,
+	`lmx compute exec <sessionId> -- nvidia-smi`,
+	`lmx compute scp ./train.py <sessionId>:/workspace/train.py`,
+	`lmx compute logs <sessionId> --follow`,
+	`lmx compute stop <sessionId>`,
+	`lmx compute volume create my-work --quota-gb 50`,
+	`lmx compute volume push <volumeId> ./workspace`,
+	`lmx compute volume download <volumeId> --out workspace.tar.gz`,
+	`lmx compute host --price-per-hour 0.35`,
 	`lmx mail token`,
 	`lmx mail token --json`,
 	`lmx mail account`,
@@ -13437,6 +13449,7 @@ Command groups:
   server      Build or run model server commands
   setups      Pull saved hardware setups
   rent        Host rentals from this machine or connect to a rented listing
+  compute     Rent raw GPUs & containers by the hour, manage volumes, or host a machine
   mail        Set up agent mail (mailmaxxing) tokens for the mmx client
   skill       Print or install the embedded agent skill
   update      Update the installed release

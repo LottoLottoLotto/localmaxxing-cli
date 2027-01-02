@@ -19,11 +19,12 @@ import (
 )
 
 type computeVolumeRestoreSpec struct {
-	VolumeID    string
-	DownloadURL string
-	SHA256      string
-	SizeBytes   int64
-	Error       string
+	VolumeID     string
+	DownloadURL  string
+	SHA256       string
+	SizeBytes    int64
+	Error        string
+	DeltaRestore *computeVolumeDeltaRestoreSpec
 }
 
 func parseVolumeRestoreSpec(raw any) *computeVolumeRestoreSpec {
@@ -40,11 +41,12 @@ func parseVolumeRestoreSpec(raw any) *computeVolumeRestoreSpec {
 		sz = int64(f)
 	}
 	return &computeVolumeRestoreSpec{
-		VolumeID:    vid,
-		DownloadURL: computeStringField(obj, "downloadUrl"),
-		SHA256:      strings.ToLower(strings.TrimSpace(computeStringField(obj, "sha256"))),
-		SizeBytes:   sz,
-		Error:       computeStringField(obj, "error"),
+		VolumeID:     vid,
+		DownloadURL:  computeStringField(obj, "downloadUrl"),
+		SHA256:       strings.ToLower(strings.TrimSpace(computeStringField(obj, "sha256"))),
+		SizeBytes:    sz,
+		Error:        computeStringField(obj, "error"),
+		DeltaRestore: parseDeltaRestoreSpec(obj["deltaRestore"]),
 	}
 }
 
@@ -210,9 +212,28 @@ func handleComputeVolumeDownload(args cliArgs) error {
 		SizeBytes   int64  `json:"sizeBytes"`
 		SHA256      string `json:"sha256"`
 		DownloadURL string `json:"downloadUrl"`
+		Delta       any    `json:"delta"`
 	}
 	_ = json.Unmarshal(raw, &meta)
 	outPath := firstNonEmpty(positional(args, 4), opt(args, "path"), meta.Filename, volID+".tar.gz")
+
+	if deltaSpec := parseDeltaRestoreSpec(meta.Delta); deltaSpec != nil {
+		progress := newTransferProgress("restore")
+		progress.size.Store(meta.SizeBytes)
+		stopPrinting := printTransfer(args, progress)
+		written, dErr := exportDeltaVolumeToTarGz(context.Background(), deltaSpec, outPath, progress)
+		stopPrinting()
+		if dErr != nil {
+			return dErr
+		}
+		if hasFlag(args, "json") {
+			printJSON(args, map[string]any{"volumeId": volID, "path": outPath, "sizeBytes": written, "sha256": meta.SHA256})
+			return nil
+		}
+		fmt.Printf("Downloaded portable volume %s -> %s (%.2f MiB)\n", volID, outPath, float64(written)/(1024*1024))
+		fmt.Printf("Extract anywhere: mkdir -p workspace && tar -xzf %s -C workspace\n", outPath)
+		return nil
+	}
 
 	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o755)
@@ -349,6 +370,40 @@ func handleComputeVolumePush(args cliArgs) error {
 	}
 
 	progress := newTransferProgress("save")
+	uploader := volumeUploader{
+		endpoint:   apiURL(args) + "/api/compute/volumes/" + url.PathEscape(volID) + "/upload",
+		apiKey:     key,
+		stallLimit: volumeStallLimit,
+		progress:   progress,
+		onRetry:    func(err error) { fmt.Fprintf(os.Stderr, "[volume] %v; trying again\n", err) },
+	}
+	if st.IsDir() {
+		progress.rawTotal.Store(dirBytes(srcPath))
+		stopPrinting := printTransfer(args, progress)
+		deltaSaved, deltaErr := pushLocalDirDelta(context.Background(), uploader, srcPath)
+		stopPrinting()
+		if deltaErr == nil {
+			if hasFlag(args, "json") {
+				printJSON(args, map[string]any{
+					"volumeId":      volID,
+					"sizeBytes":     deltaSaved.SizeBytes,
+					"uploadedBlobs": deltaSaved.UploadedBlobs,
+					"uploadedBytes": deltaSaved.UploadedBytes,
+					"reusedBlobs":   deltaSaved.ReusedBlobs,
+					"sha256":        deltaSaved.SHA256,
+				})
+				return nil
+			}
+			fmt.Printf("Uploaded %s -> portable volume %s (%.2f MiB stored; %d new chunk(s) = %.2f MiB sent, %d reused)\n",
+				srcPath, volID, float64(deltaSaved.SizeBytes)/(1024*1024), deltaSaved.UploadedBlobs, float64(deltaSaved.UploadedBytes)/(1024*1024), deltaSaved.ReusedBlobs)
+			return nil
+		}
+		if !errors.Is(deltaErr, errDeltaUnsupported) {
+			return deltaErr
+		}
+		progress = newTransferProgress("save")
+	}
+
 	var archive io.Reader
 	var minBytes int64
 	if st.IsDir() {
@@ -368,14 +423,7 @@ func handleComputeVolumePush(args cliArgs) error {
 		archive, minBytes = f, st.Size()
 		progress.size.Store(st.Size())
 	}
-
-	uploader := volumeUploader{
-		endpoint:   apiURL(args) + "/api/compute/volumes/" + url.PathEscape(volID) + "/upload",
-		apiKey:     key,
-		stallLimit: volumeStallLimit,
-		progress:   progress,
-		onRetry:    func(err error) { fmt.Fprintf(os.Stderr, "[volume] %v; trying again\n", err) },
-	}
+	uploader.progress = progress
 	stopPrinting := printTransfer(args, progress)
 	stored, err := uploader.upload(context.Background(), archive, minBytes)
 	stopPrinting()

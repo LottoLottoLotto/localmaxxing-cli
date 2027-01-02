@@ -1,0 +1,469 @@
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func buildTestTar(t *testing.T, files map[string][]byte) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for name, body := range files {
+		hdr := &tar.Header{
+			Name:     name,
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+			ModTime:  time.Unix(1700000000, 0),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Include lost+found to ensure cleanArchiveRelPath filters ext4 root artifacts.
+	_ = tw.WriteHeader(&tar.Header{Name: "./lost+found", Typeflag: tar.TypeDir, Mode: 0o700})
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf
+}
+
+func TestDeltaVolumeChunkDedupCacheAndExport(t *testing.T) {
+	tmpCache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", tmpCache)
+
+	var mu sync.Mutex
+	blobs := map[string][]byte{}
+	var putCount atomic.Int32
+	var getCount atomic.Int32
+	var latestManifest volumeDeltaManifest
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /delta", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Chunks []string `json:"chunks"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		defer mu.Unlock()
+		urls := map[string]string{}
+		var existing int64
+		for _, h := range body.Chunks {
+			if b, ok := blobs[h]; ok {
+				existing += int64(len(b))
+			} else {
+				urls[h] = srv.URL + "/blob/" + h
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"volumeId":      "v1",
+			"maxBytes":      int64(1 << 30),
+			"existingBytes": existing,
+			"uploadUrls":    urls,
+		})
+	})
+	mux.HandleFunc("PUT /blob/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		putCount.Add(1)
+		mu.Lock()
+		blobs[r.PathValue("hash")] = data
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /blob/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		getCount.Add(1)
+		mu.Lock()
+		data, ok := blobs[r.PathValue("hash")]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("PATCH /delta", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Entries []volumeDeltaEntry `json:"entries"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		defer mu.Unlock()
+		needed := map[string]int64{}
+		var total int64
+		for _, e := range body.Entries {
+			for _, h := range e.Chunks {
+				b, ok := blobs[h]
+				if !ok {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				needed[h] = int64(len(b))
+			}
+		}
+		// Prune unreferenced blobs just like production route.ts.
+		for h := range blobs {
+			if _, ok := needed[h]; !ok {
+				delete(blobs, h)
+			}
+		}
+		for _, sz := range needed {
+			total += sz
+		}
+		latestManifest = volumeDeltaManifest{Version: 1, Entries: body.Entries, Blobs: needed}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d", len(body.Entries), total)))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"volume": map[string]any{
+				"sizeBytes": total,
+				"sha256":    hex.EncodeToString(sum[:]),
+			},
+		})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 20 MiB weights file (splits into 16 MiB + 4 MiB chunks) + 1 small config file (3 total chunks).
+	weights := randomBytes(20 * 1024 * 1024)
+	cfgV1 := []byte(`{"lr": 1e-4}`)
+	tar1 := buildTestTar(t, map[string][]byte{
+		"model/weights.bin": weights,
+		"config.json":       cfgV1,
+	})
+
+	up := volumeUploader{endpoint: srv.URL + "/upload", apiKey: "k", sessionID: "s1"}
+	saved1, err := saveTarStreamDelta(t.Context(), up, tar1)
+	if err != nil {
+		t.Fatalf("first delta save: %v", err)
+	}
+	if saved1.UploadedBlobs != 3 || saved1.ReusedBlobs != 0 || putCount.Load() != 3 {
+		t.Fatalf("expected 3 uploaded / 0 reused blobs, got %+v (puts=%d)", saved1, putCount.Load())
+	}
+
+	// Second save: modify ONLY config.json; the 20 MiB weights file (2 chunks) must upload 0 bytes!
+	putCount.Store(0)
+	cfgV2 := []byte(`{"lr": 5e-5, "step": 200}`)
+	tar2 := buildTestTar(t, map[string][]byte{
+		"model/weights.bin": weights,
+		"config.json":       cfgV2,
+	})
+	saved2, err := saveTarStreamDelta(t.Context(), up, tar2)
+	if err != nil {
+		t.Fatalf("second delta save: %v", err)
+	}
+	if saved2.UploadedBlobs != 1 || saved2.ReusedBlobs != 2 || putCount.Load() != 1 {
+		t.Fatalf("expected 1 uploaded / 2 reused blobs on delta update, got %+v (puts=%d)", saved2, putCount.Load())
+	}
+	mu.Lock()
+	blobCount := len(blobs)
+	manifestSnap := latestManifest
+	mu.Unlock()
+	if blobCount != 3 {
+		t.Fatalf("expected old config chunk to be pruned (3 live blobs), got %d", blobCount)
+	}
+
+	// Restore #1: local host blob cache is warm -> should perform 0 network GET requests!
+	dlURLs := map[string]string{}
+	for h := range manifestSnap.Blobs {
+		dlURLs[h] = srv.URL + "/blob/" + h
+	}
+	spec := &computeVolumeDeltaRestoreSpec{Manifest: manifestSnap, DownloadURLs: dlURLs}
+	var restoredTar bytes.Buffer
+	cacheHits, downloaded, err := writeManifestAsTar(t.Context(), spec, &restoredTar, nil)
+	if err != nil {
+		t.Fatalf("restore from warm cache: %v", err)
+	}
+	if getCount.Load() != 0 || cacheHits != 3 || downloaded != 0 {
+		t.Fatalf("expected 0 HTTP GETs / 3 cache hits, got gets=%d hits=%d dl=%d", getCount.Load(), cacheHits, downloaded)
+	}
+
+	// Restore #2: cold cache (new host) -> downloads & verifies SHA-256 of all 3 chunks.
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	restoredTar.Reset()
+	cacheHits2, downloaded2, err := writeManifestAsTar(t.Context(), spec, &restoredTar, nil)
+	if err != nil {
+		t.Fatalf("restore from cold cache: %v", err)
+	}
+	if getCount.Load() != 3 || cacheHits2 != 0 || downloaded2 != 3 {
+		t.Fatalf("expected 3 HTTP GETs on cold cache, got gets=%d hits=%d dl=%d", getCount.Load(), cacheHits2, downloaded2)
+	}
+
+	gotFiles := map[string][]byte{}
+	tr := tar.NewReader(&restoredTar)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotFiles[hdr.Name] = b
+	}
+	if !bytes.Equal(gotFiles["model/weights.bin"], weights) {
+		t.Fatalf("restored weights mismatch (got %d bytes)", len(gotFiles["model/weights.bin"]))
+	}
+	if !bytes.Equal(gotFiles["config.json"], cfgV2) {
+		t.Fatalf("restored config mismatch: %q", gotFiles["config.json"])
+	}
+	if _, hasLostFound := gotFiles["lost+found"]; hasLostFound {
+		t.Fatalf("lost+found should be excluded from delta manifest")
+	}
+}
+
+func TestDiscoverHostHFCacheAndBootSnippet(t *testing.T) {
+	hub := t.TempDir()
+	// Valid cached repo
+	validRepo := filepath.Join(hub, "models--Qwen--Qwen2.5-7B-Instruct")
+	if err := os.MkdirAll(filepath.Join(validRepo, "snapshots", "abc123"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(validRepo, "blobs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(validRepo, "blobs", "sha256deadbeef"), []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Incomplete repo (no blobs) -> must be ignored
+	incomplete := filepath.Join(hub, "models--meta-llama--Broken")
+	_ = os.MkdirAll(filepath.Join(incomplete, "snapshots", "def456"), 0o755)
+	_ = os.MkdirAll(filepath.Join(incomplete, "blobs"), 0o755)
+
+	if dir, models := discoverHostHFCache(hub, true); dir != "" || len(models) != 0 {
+		t.Fatalf("expected disabled HF cache to return empty, got dir=%q models=%v", dir, models)
+	}
+	dir, models := discoverHostHFCache(hub, false)
+	if dir != hub || len(models) != 1 || models[0] != "Qwen/Qwen2.5-7B-Instruct" {
+		t.Fatalf("unexpected HF cache discovery: dir=%q models=%v", dir, models)
+	}
+	snippet := hfCacheBootSnippet()
+	if !strings.Contains(snippet, "/opt/lmx_hf_hub/models--*") || !strings.Contains(snippet, "/root/.cache/huggingface/hub") {
+		t.Fatalf("unexpected boot snippet: %s", snippet)
+	}
+}
+
+func TestWritePodWebTerminalAuthAndPTY(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pod web terminal runs inside Linux containers")
+	}
+	pyPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	origRoot := computeWorkspaceRoot
+	computeWorkspaceRoot = t.TempDir()
+	defer func() { computeWorkspaceRoot = origRoot }()
+
+	scriptPath, tokenPath, token, err := writePodWebTerminal("sess-webterm-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(token) < 32 {
+		t.Fatalf("expected strong random token, got %q", token)
+	}
+
+	// Pick an ephemeral free localhost TCP port and patch TOKEN_FILE / PORT in a temp copy.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	rawPy, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched := strings.Replace(string(rawPy), `TOKEN_FILE = "/etc/lmx_webterm.tok"`, fmt.Sprintf(`TOKEN_FILE = %q`, tokenPath), 1)
+	patched = strings.Replace(patched, "PORT = 7681", fmt.Sprintf("PORT = %d", port), 1)
+	patched = strings.Replace(patched, `"0.0.0.0"`, `"127.0.0.1"`, 1)
+	testScript := filepath.Join(computeWorkspaceRoot, "run_test_webterm.py")
+	if err := os.WriteFile(testScript, []byte(patched), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), pyPath, testScript)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	var resp *http.Response
+	for attempt := 0; attempt < 40; attempt++ {
+		resp, err = http.Get(baseURL + "/")
+		if err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("webterm server did not start: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without token, got %d", resp.StatusCode)
+	}
+
+	okResp, err := http.Get(baseURL + "/?token=" + token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || !bytes.Contains(htmlBytes, []byte("xterm.min.js")) {
+		t.Fatalf("expected 200 xterm HTML, got status=%d len=%d", okResp.StatusCode, len(htmlBytes))
+	}
+
+	// Perform a real RFC 6455 WebSocket upgrade + masked client command over PTY.
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	wsKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	reqStr := fmt.Sprintf("GET /ws?token=%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", token, port, wsKey)
+	if _, err := conn.Write([]byte(reqStr)); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	upResp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", upResp.StatusCode)
+	}
+
+	// Send masked binary frame: "echo LMX_PTY_OK\n"
+	cmdBytes := []byte("echo LMX_PTY_OK\n")
+	mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+	frame := []byte{0x82, 0x80 | byte(len(cmdBytes)), mask[0], mask[1], mask[2], mask[3]}
+	for i, b := range cmdBytes {
+		frame = append(frame, b^mask[i&3])
+	}
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+
+	var ptyOut bytes.Buffer
+	for ptyOut.Len() < 65536 && !strings.Contains(ptyOut.String(), "LMX_PTY_OK") {
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(br, hdr); err != nil {
+			break
+		}
+		ln := int(hdr[1] & 0x7f)
+		if ln == 126 {
+			ext := make([]byte, 2)
+			if _, err := io.ReadFull(br, ext); err != nil {
+				break
+			}
+			ln = int(ext[0])<<8 | int(ext[1])
+		}
+		payload := make([]byte, ln)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			break
+		}
+		if hdr[0]&0x0f == 0x02 || hdr[0]&0x0f == 0x01 {
+			ptyOut.Write(payload)
+		}
+	}
+	if !strings.Contains(ptyOut.String(), "LMX_PTY_OK") {
+		t.Fatalf("did not observe PTY echo output; got %q", ptyOut.String())
+	}
+}
+
+func TestExt4LoopbackWorkspaceQuotaEnforcesENOSPC(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("loopback ext4 quota requires Linux")
+	}
+	if findMkfsExt4() == "" {
+		t.Skip("mkfs.ext4 not available")
+	}
+	if exec.Command("docker", "info").Run() != nil {
+		t.Skip("docker daemon not available")
+	}
+	helperImg := loopHelperImage("")
+	if helperImg == "" || exec.Command("docker", "image", "inspect", helperImg).Run() != nil {
+		t.Skip("no cached local helper image for loopback test")
+	}
+
+	origDiskRoot := computeDiskImageRoot
+	tmpDiskDir, err := os.MkdirTemp("/var/tmp", "lmx-quota-test-*")
+	if err != nil {
+		tmpDiskDir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(tmpDiskDir) })
+	}
+	computeDiskImageRoot = tmpDiskDir
+	defer func() { computeDiskImageRoot = origDiskRoot }()
+
+	sid := fmt.Sprintf("quota-ut-%d", os.Getpid())
+	defer removeWorkspaceVolume(sid)
+
+	if err := createWorkspaceVolume(sid, helperImg, 1); err != nil {
+		t.Fatalf("createWorkspaceVolume: %v", err)
+	}
+	loopMetaPath := filepath.Join(computeDiskImageRoot, sid+".loop")
+	loopMetaRaw, err := os.ReadFile(loopMetaPath)
+	if err != nil {
+		t.Skipf("loopback mount not permitted in this container/host environment (fell back to standard volume): %v", err)
+	}
+	loopDev := strings.Split(strings.TrimSpace(string(loopMetaRaw)), "\n")[0]
+	if !strings.HasPrefix(loopDev, "/dev/loop") {
+		t.Fatalf("expected /dev/loopN in %s, got %q", loopMetaPath, loopDev)
+	}
+
+	// Verify writing >1 GiB into /workspace fails immediately in-kernel with ENOSPC ("No space left on device").
+	volName := "lmx-ws-" + sid
+	out, runErr := exec.Command(
+		"docker", "run", "--rm", "--network", "none",
+		"-v", volName+":/workspace",
+		"--entrypoint", "sh", helperImg,
+		"-c", "dd if=/dev/zero of=/workspace/over.bin bs=1M count=1150 2>&1",
+	).CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("expected dd past 1 GiB quota to fail with ENOSPC, but it succeeded! output=%s", string(out))
+	}
+	if !strings.Contains(strings.ToLower(string(out)), "no space left on device") {
+		t.Fatalf("expected ENOSPC ('No space left on device'), got err=%v output=%s", runErr, string(out))
+	}
+
+	removeWorkspaceVolume(sid)
+	if _, err := os.Stat(filepath.Join(computeDiskImageRoot, sid+".ext4")); !os.IsNotExist(err) {
+		t.Fatalf("expected .ext4 backing image to be deleted on cleanup")
+	}
+}
