@@ -135,27 +135,14 @@ hours after renters are told.
 ## 5. Run the gateway as a service
 
 ```sh
-mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/emx-rentals.service <<'EOF'
-[Unit]
-Description=EndpointMaxxing gateway for LocalMaxxing rentals
-After=network-online.target
-
-[Service]
-Environment=EMX_HOME=%h/emx-rentals/home
-ExecStart=%h/.local/bin/emx serve --api-key-file %h/emx-rentals/master.key
-Restart=on-failure
-RestartSec=5
-KillMode=mixed
-TimeoutStopSec=90
-
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload
-systemctl --user enable --now emx-rentals
-loginctl enable-linger "$USER"      # keep user services running after logout and start them at boot
+EMX_HOME=~/emx-rentals/home emx service install --name emx-rentals --enable -- --api-key-file ~/emx-rentals/master.key
+sudo loginctl enable-linger "$USER"      # keep user services running after logout and start them at boot
 ```
+
+(If `emx` manages the model directly rather than forwarding to an external
+endpoint, add `preload: [qwen3-0.6b-q8]` under `gateway:` in
+`~/emx-rentals/home/config/config.yaml` so it warms on boot and never
+idle-unloads.)
 
 macOS: run the same command from a `launchd` agent (a plist in
 `~/Library/LaunchAgents` with `RunAtLoad` and `KeepAlive`, and `EMX_HOME` in
@@ -269,22 +256,13 @@ Set the listing to **ACTIVE** on its edit page (a rental host key cannot
 change status). Then run the host agent as a service:
 
 ```sh
-cat > ~/.config/systemd/user/lmx-rent-host.service <<'EOF'
-[Unit]
-Description=LocalMaxxing rentals host agent
-After=emx-rentals.service network-online.target
-Wants=emx-rentals.service
-
-[Service]
-EnvironmentFile=%h/emx-rentals/host.env
-ExecStart=%h/.local/bin/lmx rent host <listingId> --target http://127.0.0.1:7810 --model qwen3-0.6b-q8 --max-concurrency 4
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload && systemctl --user enable --now lmx-rent-host
+LMX_API_KEY=$(cat ~/emx-rentals/lmx-host.key) \
+  lmx rent install-service <listingId> \
+  --target http://127.0.0.1:7810 \
+  --target-key-file ~/emx-rentals/lmx-target.key \
+  --model qwen3-0.6b-q8 --max-concurrency 4
+sudo loginctl enable-linger "$USER"
+lmx rent service-status
 journalctl --user -u lmx-rent-host -n 20 --no-pager
 ```
 

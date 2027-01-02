@@ -12945,6 +12945,9 @@ var usageExamples = []string{
 	`lmx rent stats`,
 	`lmx rent host <listingId>`,
 	`lmx rent host <listingId> <listingId2> --target http://127.0.0.1:8000 --model Qwen/Qwen3-8B --max-concurrency 4`,
+	`lmx rent install-service <listingId> --target http://127.0.0.1:7810 --target-key-file ~/emx-rentals/lmx-target.key`,
+	`lmx rent service-status`,
+	`lmx rent uninstall-service`,
 	`lmx rent connect <listingId> --port 8000`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --dry-run`,
 	`EMX_API_KEY=<emx admin key> lmx rent publish <listingId> --source qwen3-0.6b=unsloth/Qwen3-0.6B-GGUF@<commit>`,
@@ -13253,7 +13256,8 @@ const usageOptions = `  --api-url <url>          LocalMaxxing origin (default: h
   --no-gateway             Do not route an endpoint command through the running gateway when --base-url is omitted
   --target <url>           lmx rent host: local OpenAI-compatible server to serve rentals from (default: the emx gateway; without --model, rents out only its running models)
   --relay-url <wss-url>    lmx rent host: relay WebSocket URL (LMX_RELAY_URL; default: wss://<api-url host>/relay/v1/agent; ws:// only for localhost)
-  --target-key <key>       lmx rent host: bearer sent with renter requests to --target (LMX_RENT_TARGET_KEY; EMX_API_KEY is used only to discover models)
+  --target-key <key>       lmx rent host / install-service: bearer sent with renter requests to --target (LMX_RENT_TARGET_KEY; EMX_API_KEY is used only to discover models)
+  --target-key-file <path> lmx rent install-service: read --target-key from a file and store it in the 0600 systemd env file
   --shared-cache <id>      lmx rent host: this listing's renters share one prompt cache at the emx target (they trust each other); repeatable
   --rental-token <token>   lmx rent connect: send as x-rental-token on every rental request
   --mine                   lmx rent list: list your own listings (all statuses; needs your API key)
@@ -13342,6 +13346,9 @@ var commandDescriptions = map[string]string{
 	"gateway":                 "Run the emx gateway: one OpenAI/Anthropic-compatible endpoint that routes requests to every loaded model by name.",
 	"rent":                    "Rent out local inference (host: one free or paid listing on a free account, more with Pro) or use a rented listing locally (connect, needs credits).",
 	"rent host":               "Serve your listings from this machine through the LocalMaxxing relay over one outbound connection.",
+	"rent install-service":    "Install and start a systemd user service running lmx rent host across reboots (keys stored in a 0600 env file).",
+	"rent uninstall-service":  "Stop, disable, and remove the lmx rent host systemd user service and its env file.",
+	"rent service-status":     "Show the systemd user service status for lmx rent host.",
 	"rent connect":            "Expose a rented listing as a local OpenAI-compatible base URL using your API key.",
 	"rent list":               "List public rental listings, or your own with --mine.",
 	"rent stats":              "Show what your listings sold: tokens, requests, renters, what renters paid and what you earned, per listing model.",
