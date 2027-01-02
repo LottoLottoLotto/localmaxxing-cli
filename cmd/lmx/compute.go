@@ -851,6 +851,7 @@ type detectedHostSpecs struct {
 	GPUCount             int
 	VRAMGb               int
 	AcceleratorType      string
+	DriverVersion        string
 	TotalBoxAccelerators int
 	CPUCores             int
 	RAMGb                int
@@ -1059,13 +1060,16 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 	}
 
 	detectCUDA := func() bool {
-		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
 		if err != nil {
-			return false
+			out, err = exec.Command("nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+			if err != nil {
+				return false
+			}
 		}
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		var totalMB int
-		var name string
+		var name, driverVer string
 		count := 0
 		for _, line := range lines {
 			parts := strings.Split(line, ",")
@@ -1078,6 +1082,9 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 			if mb, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
 				totalMB += mb
 			}
+			if driverVer == "" && len(parts) >= 3 {
+				driverVer = strings.TrimSpace(parts[2])
+			}
 			count++
 		}
 		if count > 0 && name != "" {
@@ -1085,6 +1092,7 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 			specs.GPUCount = count
 			specs.VRAMGb = max(1, (totalMB+512)/1024)
 			specs.AcceleratorType = "cuda"
+			specs.DriverVersion = driverVer
 			return true
 		}
 		return false
@@ -1403,6 +1411,9 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 		"dockerReady":    dockerOK,
 		"gpuReady":       gpuOK,
 		"freeDiskGb":     hostFreeDiskGb(),
+	}
+	if specs.DriverVersion != "" {
+		res["driverVersion"] = specs.DriverVersion
 	}
 	if specs.AcceleratorType == "tenstorrent" {
 		res["hugepagesGb"] = hostHugepagesKb() / (1024 * 1024)
@@ -1951,7 +1962,11 @@ func handleComputeVerify(args cliArgs) error {
 		return nil
 	}
 	fmt.Printf("LocalMaxxing Compute Host Verification\n")
-	fmt.Printf("  GPU/Accelerator: %dx %s (%d GB, %s)  [gpuReady=%v]\n", specs.GPUCount, specs.GPUModel, specs.VRAMGb, specs.AcceleratorType, checks["gpuReady"])
+	if specs.DriverVersion != "" {
+		fmt.Printf("  GPU/Accelerator: %dx %s (%d GB, %s, driver %s)  [gpuReady=%v]\n", specs.GPUCount, specs.GPUModel, specs.VRAMGb, specs.AcceleratorType, specs.DriverVersion, checks["gpuReady"])
+	} else {
+		fmt.Printf("  GPU/Accelerator: %dx %s (%d GB, %s)  [gpuReady=%v]\n", specs.GPUCount, specs.GPUModel, specs.VRAMGb, specs.AcceleratorType, checks["gpuReady"])
+	}
 	fmt.Printf("  Pod Allocation:  %d CPU cores · %d GB RAM · %d GB scratch disk (box accelerators: %d)\n", allocCores, allocRAM, allocDisk, specs.TotalBoxAccelerators)
 	fmt.Printf("  Docker Runtime:  dockerReady=%v\n", checks["dockerReady"])
 	fmt.Printf("  Host Firewall:   firewallActive=%v\n", checks["firewallActive"])
@@ -2220,6 +2235,34 @@ type computeStartedPod struct {
 	SSHHostPublicKey   string
 }
 
+// podThreadVars tell math libraries how many threads to start. They go by the cores they see, which are all of the
+// host's, and more threads than the pod has cores to run slow each other down. With several GPUs a process for each
+// is the rule, and the cores are divided among them. What the renter or the image set stays.
+func podThreadVars(cores, gpus int, renter map[string]string, image []string) map[string]string {
+	threads := strconv.Itoa(max(1, cores/max(1, gpus)))
+	vars := map[string]string{}
+	for _, name := range []string{"OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS"} {
+		if _, set := renter[name]; !set && !slices.Contains(image, name) {
+			vars[name] = threads
+		}
+	}
+	return vars
+}
+
+// imageEnvNames are the variables an image sets.
+func imageEnvNames(image string) []string {
+	out, err := exec.Command("docker", "image", "inspect", "--format", `{{range .Config.Env}}{{println .}}{{end}}`, image).Output()
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for line := range strings.Lines(string(out)) {
+		name, _, _ := strings.Cut(line, "=")
+		names = append(names, name)
+	}
+	return names
+}
+
 // writePodEnvFile holds a pod's variables for docker to read. Arguments can be read by every program of the host,
 // and docker's own environment must not hold what a renter chose (DOCKER_HOST).
 func writePodEnvFile(sessionID string, vars map[string]string) (string, error) {
@@ -2423,6 +2466,9 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	}
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
+	}
+	for name, threads := range podThreadVars(o.CPUCores, len(o.GPUIndices), o.EnvVars, imageEnvNames(o.DockerImage)) {
+		dockerArgs = append(dockerArgs, "-e", name+"="+threads)
 	}
 	if len(o.EnvVars) > 0 {
 		envFile, err := writePodEnvFile(o.SessionID, o.EnvVars)
@@ -2748,8 +2794,18 @@ func computeStringField(m map[string]any, key string) string {
 	return s
 }
 
+func parseComputeDriverMajor(ver string) int {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return 0
+	}
+	majorStr, _, _ := strings.Cut(ver, ".")
+	n, _ := strconv.Atoi(majorStr)
+	return max(0, n)
+}
+
 // computeTemplateImages are the images of the site's templates for an accelerator, the most used first.
-func computeTemplateImages(baseURL, accelerator string) []string {
+func computeTemplateImages(baseURL, accelerator, driverVersion string) []string {
 	answer, err := fetchJSON("GET", baseURL+"/api/compute/machines?online=1", "", nil)
 	if err != nil {
 		return nil
@@ -2759,11 +2815,16 @@ func computeTemplateImages(baseURL, accelerator string) []string {
 		Templates []struct {
 			DockerImage      string   `json:"dockerImage"`
 			AcceleratorTypes []string `json:"acceleratorTypes"`
+			MinDriverMajor   int      `json:"minDriverMajor"`
 		} `json:"templates"`
 	}
 	_ = json.Unmarshal(raw, &listed)
+	hostMajor := parseComputeDriverMajor(driverVersion)
 	var images []string
 	for _, template := range listed.Templates {
+		if template.MinDriverMajor > 0 && accelerator == "cuda" && hostMajor > 0 && hostMajor < template.MinDriverMajor {
+			continue
+		}
 		if slices.Contains(template.AcceleratorTypes, accelerator) && !slices.Contains(images, template.DockerImage) {
 			images = append(images, template.DockerImage)
 		}
@@ -2926,6 +2987,9 @@ func handleComputeHost(args cliArgs) error {
 			"diskGb":          specs.DiskGb,
 			"pricePerHourUsd": price,
 			"isolationTier":   isolationTier,
+		}
+		if specs.DriverVersion != "" {
+			payload["driverVersion"] = specs.DriverVersion
 		}
 		if region != "" {
 			payload["region"] = region
@@ -3167,7 +3231,7 @@ func handleComputeHost(args cliArgs) error {
 		}
 		go prepullComputeImages(images)
 	} else if !hasFlag(args, "no-prepull") && !saveOnly {
-		images := computeTemplateImages(apiURL(args), specs.AcceleratorType)
+		images := computeTemplateImages(apiURL(args), specs.AcceleratorType, specs.DriverVersion)
 		if !hasFlag(args, "prepull") {
 			images = images[:min(1, len(images))]
 		}
