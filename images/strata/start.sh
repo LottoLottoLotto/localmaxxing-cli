@@ -8,6 +8,14 @@ if [ -z "${API_KEY:-}" ]; then
   # Strata does not serve without one.
   [ -s /data/pod-key ] || (umask 077; openssl rand -hex 24 > /data/pod-key)
   API_KEY=$(cat /data/pod-key); export API_KEY
-  echo "API key for this pod (set API_KEY to choose it): $API_KEY"
+  # Once it serves: the lines of the download would push it out of the logs.
+  (until curl -sf -m 5 http://127.0.0.1:8000/health >/dev/null; do sleep 5; done
+   echo "API key of this pod (also in /data/pod-key; set API_KEY to choose it): $API_KEY") &
 fi
+# A download that broke off goes on where it was.
+for pause in 15 30 60 120 300; do
+  /opt/strata/entrypoint.sh && exit
+  echo "Strata stopped; trying again in $pause seconds"
+  sleep $pause
+done
 exec /opt/strata/entrypoint.sh
