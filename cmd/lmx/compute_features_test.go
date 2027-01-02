@@ -267,21 +267,34 @@ func TestDiscoverHostHFCacheAndBootSnippet(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(validRepo, "blobs", "sha256deadbeef"), []byte("weights"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Incomplete repo (no blobs) -> must be ignored
+	// Incomplete repo (no blobs) + private dataset + secret token file -> must NEVER be mounted or discovered
 	incomplete := filepath.Join(hub, "models--meta-llama--Broken")
 	_ = os.MkdirAll(filepath.Join(incomplete, "snapshots", "def456"), 0o755)
 	_ = os.MkdirAll(filepath.Join(incomplete, "blobs"), 0o755)
+	privateDataset := filepath.Join(hub, "datasets--PrivateOrg--ProprietaryData")
+	_ = os.MkdirAll(filepath.Join(privateDataset, "snapshots", "111"), 0o755)
+	_ = os.WriteFile(filepath.Join(hub, "token"), []byte("hf_secret_token"), 0o600)
 
-	if dir, models := discoverHostHFCache(hub, true); dir != "" || len(models) != 0 {
-		t.Fatalf("expected disabled HF cache to return empty, got dir=%q models=%v", dir, models)
+	// Default (empty explicitDir) MUST return empty so personal ~/.cache/huggingface/hub is NEVER implicitly mounted!
+	if dirs, models := discoverHostHFCache("", false); len(dirs) != 0 || len(models) != 0 {
+		t.Fatalf("expected implicit empty --hf-cache to mount nothing, got dirs=%v models=%v", dirs, models)
 	}
-	dir, models := discoverHostHFCache(hub, false)
-	if dir != hub || len(models) != 1 || models[0] != "Qwen/Qwen2.5-7B-Instruct" {
-		t.Fatalf("unexpected HF cache discovery: dir=%q models=%v", dir, models)
+	if dirs, models := discoverHostHFCache(hub, true); len(dirs) != 0 || len(models) != 0 {
+		t.Fatalf("expected disabled HF cache to return empty, got dirs=%v models=%v", dirs, models)
+	}
+	dirs, models := discoverHostHFCache(hub, false)
+	if len(dirs) != 1 || filepath.Base(dirs[0]) != "models--Qwen--Qwen2.5-7B-Instruct" || len(models) != 1 || models[0] != "Qwen/Qwen2.5-7B-Instruct" {
+		t.Fatalf("unexpected HF cache discovery: dirs=%v models=%v", dirs, models)
 	}
 	snippet := hfCacheBootSnippet()
 	if !strings.Contains(snippet, "/opt/lmx_hf_hub/models--*") || !strings.Contains(snippet, "/root/.cache/huggingface/hub") {
 		t.Fatalf("unexpected boot snippet: %s", snippet)
+	}
+	// Verify runtime-escape env vars (NVIDIA_VISIBLE_DEVICES, TT_VISIBLE_DEVICES, DOCKER_HOST) are blocked.
+	for _, forbidden := range []string{"NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_DRIVER_CAPABILITIES=all", "TT_VISIBLE_DEVICES=0", "DOCKER_HOST=unix:///var/run/docker.sock"} {
+		if _, err := parseComputeEnvList([]string{forbidden}); err == nil {
+			t.Fatalf("expected parseComputeEnvList to block %q", forbidden)
+		}
 	}
 }
 
@@ -432,7 +445,7 @@ func TestExt4LoopbackWorkspaceQuotaEnforcesENOSPC(t *testing.T) {
 	if exec.Command("docker", "info").Run() != nil {
 		t.Skip("docker daemon not available")
 	}
-	helperImg := loopHelperImage("")
+	helperImg := trustedLoopHelperImage()
 	if helperImg == "" || exec.Command("docker", "image", "inspect", helperImg).Run() != nil {
 		t.Skip("no cached local helper image for loopback test")
 	}
@@ -550,6 +563,21 @@ func TestHostProIdleRunnerAndHelpers(t *testing.T) {
 	}
 	if len(chunks) != 4 || chunks[0] != 1 || chunks[1] != 2 || chunks[2] != 4 || chunks[3] != 8 {
 		t.Fatalf("unexpected chunks: %v", chunks)
+	}
+
+	renters, err := parseAllowedRentersCSV(" @Follower_One , alice@example.com, follower_one , Bob ")
+	if err != nil {
+		t.Fatalf("parseAllowedRentersCSV: %v", err)
+	}
+	if len(renters) != 3 || renters[0] != "follower_one" || renters[1] != "alice@example.com" || renters[2] != "bob" {
+		t.Fatalf("unexpected allowed renters: %v", renters)
+	}
+	clearPayload := map[string]any{}
+	if err := applyHostProMachineFields(cliArgs{opts: map[string]string{"allow-renters": "all"}}, clearPayload, true); err != nil {
+		t.Fatalf("applyHostProMachineFields(all): %v", err)
+	}
+	if cleared, ok := clearPayload["allowedRenters"].([]string); !ok || len(cleared) != 0 {
+		t.Fatalf("expected empty slice when clearing --allow-renters all, got %#v", clearPayload["allowedRenters"])
 	}
 
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)

@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [pytorch, llama-cpp, vllm, sglang, strata, unsloth]
+        name: [pytorch, llama-cpp, vllm, sglang, strata, unsloth, tenstorrent-metal]
     uses: ./.github/workflows/pod-image.yml
     with: { name: "${{ matrix.name }}" }
     secrets: inherit

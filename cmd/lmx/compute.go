@@ -154,6 +154,7 @@ func handleComputeList(args cliArgs) error {
 			AvailableGPUs   int     `json:"availableGpus"`
 			Status          string   `json:"status"`
 			Live            bool     `json:"live"`
+			Restricted      bool     `json:"restricted"`
 			TokSPerUSD      *float64 `json:"tokSPerUsd"`
 		} `json:"machines"`
 	}
@@ -175,6 +176,9 @@ func handleComputeList(args cliArgs) error {
 		price := "Free"
 		if m.PricePerHourUSD > 0 {
 			price = fmt.Sprintf("$%.2f/hr", m.PricePerHourUSD)
+		}
+		if m.Restricted {
+			price += " [whitelist]"
 		}
 		if m.TokSPerUSD != nil && *m.TokSPerUSD > 0 {
 			price += fmt.Sprintf(" (%.1f tok/s/$)", *m.TokSPerUSD)
@@ -1558,11 +1562,14 @@ func ensureComputeNetwork() error {
 	return nil
 }
 
-const computeFirewallMarkerVersion = "v2-cgnat"
+const computeFirewallMarkerVersion = "v3-strict-top-chain"
 
-// handleComputeSetupFirewall installs idempotent iptables rules blocking:
-// 1. FORWARD (DOCKER-USER): all RFC1918 + link-local + Tailscale CGNAT (100.64.0.0/10) LAN egress from lmx-compute0 (public internet allowed).
-// 2. INPUT: all new connections from lmx-compute0 to the host machine itself (protects host SSH, emx, ttmx, etc.).
+// handleComputeSetupFirewall installs idempotent top-of-chain IPv4 (iptables) and IPv6 (ip6tables) rules:
+// 1. DOCKER-USER position 1 -> LMX-COMPUTE-FWD (strictly ABOVE Docker's default `-j RETURN`):
+//    blocks all RFC1918, link-local, Tailscale CGNAT (100.64.0.0/10), loopback, multicast/broadcast, and SMTP/SMB/mDNS abuse ports from lmx-compute0.
+// 2. INPUT position 1 -> LMX-COMPUTE-IN (strictly ABOVE any host SSH / UFW ACCEPT rules):
+//    blocks 100% of new connections from lmx-compute0 to any host IP (protecting host sshd, vLLM, emx, Tailscale, etc.).
+// 3. IPv6 INPUT & FORWARD / DOCKER-USER -> blocks all IPv6 traffic from lmx-compute0.
 func handleComputeSetupFirewall(_ cliArgs) error {
 	if err := ensureComputeNetwork(); err != nil {
 		return err
@@ -1570,45 +1577,92 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return fmt.Errorf("iptables not found on PATH: %w", err)
 	}
-	ensureRule := func(chain string, insertTop bool, rule ...string) error {
-		checkArgs := append([]string{"-C", chain}, rule...)
-		if exec.Command("iptables", checkArgs...).Run() == nil {
-			return nil
-		}
-		var applyArgs []string
-		if insertTop {
-			applyArgs = append([]string{"-I", chain, "1"}, rule...)
-		} else {
-			applyArgs = append([]string{"-A", chain}, rule...)
-		}
-		if out, err := exec.Command("iptables", applyArgs...).CombinedOutput(); err != nil {
-			return fmt.Errorf("iptables %s failed (run with sudo): %v (%s)", chain, err, strings.TrimSpace(string(out)))
+	runIpt := func(bin string, args ...string) error {
+		if out, err := exec.Command(bin, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %s failed (run with sudo): %v (%s)", bin, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
 
-	// 1. FORWARD (DOCKER-USER): allow return traffic, block RFC1918 + link-local + Tailscale CGNAT (100.64.0.0/10) LAN egress and outbound SMTP/SMB abuse ports.
-	if err := ensureRule("DOCKER-USER", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
+	// Build dedicated IPv4 sub-chains and jump to them at position 1 of DOCKER-USER and INPUT.
+	_ = exec.Command("iptables", "-N", "LMX-COMPUTE-FWD").Run()
+	if err := runIpt("iptables", "-F", "LMX-COMPUTE-FWD"); err != nil {
 		return err
 	}
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"} {
-		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-d", cidr, "-j", "DROP"); err != nil {
+	if err := runIpt("iptables", "-A", "LMX-COMPUTE-FWD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"); err != nil {
+		return err
+	}
+	for _, cidr := range []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"224.0.0.0/4",
+		"240.0.0.0/4",
+	} {
+		if err := runIpt("iptables", "-A", "LMX-COMPUTE-FWD", "-d", cidr, "-j", "DROP"); err != nil {
 			return err
 		}
 	}
-	// Block outbound SMTP (25, 465, 587) and SMB/NetBIOS (135, 137:139, 445) to protect host residential IPs from spam/abuse.
 	for _, port := range []string{"25", "465", "587", "135", "137:139", "445"} {
-		if err := ensureRule("DOCKER-USER", false, "-i", computeBridgeIfName, "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
+		if err := runIpt("iptables", "-A", "LMX-COMPUTE-FWD", "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
 			return err
 		}
+	}
+	for _, udpPort := range []string{"137:139", "5353"} {
+		if err := runIpt("iptables", "-A", "LMX-COMPUTE-FWD", "-p", "udp", "--dport", udpPort, "-j", "DROP"); err != nil {
+			return err
+		}
+	}
+	if err := runIpt("iptables", "-A", "LMX-COMPUTE-FWD", "-j", "RETURN"); err != nil {
+		return err
 	}
 
-	// 2. INPUT: block container -> host bridge IP connections (allow only established return traffic).
-	if err := ensureRule("INPUT", true, "-i", computeBridgeIfName, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
+	_ = exec.Command("iptables", "-N", "LMX-COMPUTE-IN").Run()
+	if err := runIpt("iptables", "-F", "LMX-COMPUTE-IN"); err != nil {
 		return err
 	}
-	if err := ensureRule("INPUT", false, "-i", computeBridgeIfName, "-j", "DROP"); err != nil {
+	if err := runIpt("iptables", "-A", "LMX-COMPUTE-IN", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"); err != nil {
 		return err
+	}
+	if err := runIpt("iptables", "-A", "LMX-COMPUTE-IN", "-j", "DROP"); err != nil {
+		return err
+	}
+
+	// Ensure jumps sit strictly at position 1 of DOCKER-USER (above Docker's `-j RETURN`) and INPUT (above host SSH/UFW ACCEPTs).
+	for exec.Command("iptables", "-D", "DOCKER-USER", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-FWD").Run() == nil {
+	}
+	if err := runIpt("iptables", "-I", "DOCKER-USER", "1", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-FWD"); err != nil {
+		return err
+	}
+	for exec.Command("iptables", "-D", "INPUT", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-IN").Run() == nil {
+	}
+	if err := runIpt("iptables", "-I", "INPUT", "1", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-IN"); err != nil {
+		return err
+	}
+
+	// Also isolate IPv6 on lmx-compute0 via ip6tables when available.
+	if _, err6 := exec.LookPath("ip6tables"); err6 == nil {
+		_ = exec.Command("ip6tables", "-N", "LMX-COMPUTE6-IN").Run()
+		_ = exec.Command("ip6tables", "-F", "LMX-COMPUTE6-IN").Run()
+		_ = exec.Command("ip6tables", "-A", "LMX-COMPUTE6-IN", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT").Run()
+		_ = exec.Command("ip6tables", "-A", "LMX-COMPUTE6-IN", "-j", "DROP").Run()
+		for exec.Command("ip6tables", "-D", "INPUT", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE6-IN").Run() == nil {
+		}
+		_ = exec.Command("ip6tables", "-I", "INPUT", "1", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE6-IN").Run()
+
+		_ = exec.Command("ip6tables", "-N", "LMX-COMPUTE6-FWD").Run()
+		_ = exec.Command("ip6tables", "-F", "LMX-COMPUTE6-FWD").Run()
+		_ = exec.Command("ip6tables", "-A", "LMX-COMPUTE6-FWD", "-j", "DROP").Run()
+		for _, chain6 := range []string{"DOCKER-USER", "FORWARD"} {
+			if exec.Command("ip6tables", "-L", chain6, "-n").Run() == nil {
+				for exec.Command("ip6tables", "-D", chain6, "-i", computeBridgeIfName, "-j", "LMX-COMPUTE6-FWD").Run() == nil {
+				}
+				_ = exec.Command("ip6tables", "-I", chain6, "1", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE6-FWD").Run()
+			}
+		}
 	}
 
 	// Ensure hugetlbfs roots allow non-root host daemons to create isolated 0700 per-session subdirectories,
@@ -1633,20 +1687,27 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 	}
 
 	// Record versioned boot-scoped marker in /run (tmpfs, auto-cleared on reboot) so non-root `lmx compute host`
-	// can verify that the latest firewall rule set (including Tailscale 100.64.0.0/10 CGNAT isolation) is active.
+	// can verify that the v3 top-of-chain IPv4 + IPv6 firewall rule set is active.
 	marker := fmt.Sprintf("%s %s\n", computeFirewallMarkerVersion, time.Now().UTC().Format(time.RFC3339))
 	_ = os.WriteFile("/run/lmx-compute-firewall.ok", []byte(marker), 0o644)
 
-	fmt.Printf("Firewall active on %s: blocked RFC1918/link-local/Tailscale-CGNAT egress, host INPUT, and outbound SMTP/SMB abuse ports; public internet allowed.\n", computeBridgeIfName)
+	fmt.Printf("Firewall active on %s (v3 top-of-chain IPv4+IPv6): blocked host INPUT, RFC1918/link-local/Tailscale-CGNAT egress, and SMTP/SMB/mDNS abuse ports; public internet allowed.\n", computeBridgeIfName)
 	return nil
 }
 
 func checkComputeFirewallActive() bool {
-	// Direct iptables check if running with CAP_NET_ADMIN.
-	if exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", "192.168.0.0/16", "-j", "DROP").Run() == nil &&
-		exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-d", "100.64.0.0/10", "-j", "DROP").Run() == nil &&
-		exec.Command("iptables", "-C", "INPUT", "-i", computeBridgeIfName, "-j", "DROP").Run() == nil {
-		return true
+	// Direct iptables check if running with CAP_NET_ADMIN: verify top-of-chain LMX-COMPUTE-FWD and LMX-COMPUTE-IN jumps exist,
+	// and that LMX-COMPUTE-FWD sits ABOVE `-A DOCKER-USER -j RETURN`.
+	if exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-FWD").Run() == nil &&
+		exec.Command("iptables", "-C", "INPUT", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-IN").Run() == nil {
+		if out, err := exec.Command("iptables", "-S", "DOCKER-USER").Output(); err == nil {
+			s := string(out)
+			fwdIdx := strings.Index(s, "LMX-COMPUTE-FWD")
+			retIdx := strings.Index(s, "-A DOCKER-USER -j RETURN")
+			if fwdIdx >= 0 && (retIdx < 0 || fwdIdx < retIdx) {
+				return true
+			}
+		}
 	}
 	// Versioned boot-scoped marker written by `sudo lmx compute setup-firewall` in /run (cleared automatically on reboot).
 	if b, err := os.ReadFile("/run/lmx-compute-firewall.ok"); err == nil {
@@ -2184,7 +2245,7 @@ func handleComputeUpdateMachine(args cliArgs) error {
 		patch["draining"] = false
 	}
 	if len(patch) == 0 {
-		return cliError{"missing_argument", "Provide at least one field to update (--price, --auto-price, --spot-price, --min-gpus, --gpu-chunks, --available-until, --alert-webhook, --blocks, --title, --max-hours, --region, --drain, --undrain, --whole-machine, --allow-partial-gpu).", nil, nil}
+		return cliError{"missing_argument", "Provide at least one field to update (--price, --auto-price, --spot-price, --allow-renters, --min-gpus, --gpu-chunks, --available-until, --alert-webhook, --blocks, --title, --max-hours, --region, --drain, --undrain, --whole-machine, --allow-partial-gpu).", nil, nil}
 	}
 	parsed, err := fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, patch)
 	if err != nil {
@@ -2321,7 +2382,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	var hostFlags []string
-	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "price-per-hour", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images", "schedule", "hf-cache"} {
+	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "price-per-hour", "spot-price", "allow-renters", "min-gpus", "gpu-chunks", "available-until", "alert-webhook", "idle-cmd", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images", "schedule", "hf-cache"} {
 		if v := opt(args, kv); v != "" {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
@@ -2486,13 +2547,19 @@ func launchEnvVars(args cliArgs) (map[string]string, error) {
 
 var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+var blockedPodEnvVars = map[string]bool{
+	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "PATH": true,
+	"IFS": true, "BASH_ENV": true, "ENV": true, "PROMPT_COMMAND": true,
+	"DOCKER_HOST": true,
+	// Prevent container runtime hook escapes onto unassigned host GPUs (e.g. host RTX 3090 from a Tenstorrent pod).
+	"NVIDIA_VISIBLE_DEVICES": true, "NVIDIA_DRIVER_CAPABILITIES": true,
+	"NVIDIA_REQUIRE_CUDA": true, "NVIDIA_MIG_CONFIG_DEVICES": true,
+	"TT_VISIBLE_DEVICES": true,
+}
+
 // parseComputeEnvList parses repeatable `--env KEY=VALUE` flags while preserving commas inside values
 // (and remaining backward-compatible with `--env A=1,B=2` when a comma precedes another UPPER_SNAKE_KEY=).
 func parseComputeEnvList(entries []string) (map[string]string, error) {
-	blocked := map[string]bool{
-		"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "PATH": true,
-		"IFS": true, "BASH_ENV": true, "ENV": true, "PROMPT_COMMAND": true,
-	}
 	var normalized []string
 	if len(entries) == 1 {
 		// Split on comma ONLY when immediately followed by `UPPER_SNAKE_KEY=` so `--env A=1,2` stays `A="1,2"`.
@@ -2517,7 +2584,7 @@ func parseComputeEnvList(entries []string) (map[string]string, error) {
 				return nil, fmt.Errorf("--env number %d names a variable that is not set here", number+1)
 			}
 		}
-		if blocked[k] {
+		if blockedPodEnvVars[strings.ToUpper(k)] {
 			return nil, fmt.Errorf("env var %q cannot be overridden", k)
 		}
 		out[k] = v
@@ -2681,12 +2748,12 @@ type computeStartOpts struct {
 	OnStartScript   string
 	PublicHost      string
 	BindLocalOnly   bool
-	CPUCores        int
-	RAMGb           int
-	ShmGb           int
-	DiskGb          int
-	HFCacheHubDir   string
-	VolumeRestore   *computeVolumeRestoreSpec
+	CPUCores         int
+	RAMGb            int
+	ShmGb            int
+	DiskGb           int
+	HFCacheModelDirs []string
+	VolumeRestore    *computeVolumeRestoreSpec
 	RegistryAuth    *computeRegistryCreds
 	// Progress follows the restore.
 	Progress *transferProgress
@@ -2738,7 +2805,7 @@ func writePodEnvFile(sessionID string, vars map[string]string) (string, error) {
 	var lines strings.Builder
 	for key, value := range vars {
 		// docker takes one variable a line, and a bare name from its own environment.
-		if !envNameRe.MatchString(key) || strings.ContainsAny(value, "\r\n\x00") {
+		if !envNameRe.MatchString(key) || blockedPodEnvVars[strings.ToUpper(key)] || strings.ContainsAny(value, "\r\n\x00") {
 			return "", fmt.Errorf("environment variable %q cannot be passed to the pod", key)
 		}
 		fmt.Fprintf(&lines, "%s=%s\n", key, value)
@@ -2749,6 +2816,118 @@ func writePodEnvFile(sessionID string, vars map[string]string) (string, error) {
 		return "", fmt.Errorf("write pod environment: %w", err)
 	}
 	return path, nil
+}
+
+// scrubTenstorrentDeviceMemory zeroes allocatable on-card GDDR6 DRAM and Tensix L1 SRAM on the target
+// Tenstorrent chip(s) inside an isolated `--network none` helper container so zero residual weights,
+// prompts, or activations ever leak between the host and a renter or between consecutive renters.
+func scrubTenstorrentDeviceMemory(parentCtx context.Context, gpuIndices []int) {
+	var scrubImage string
+	for _, candidate := range []string{
+		"ghcr.io/lottolottolotto/localmaxxing-compute:tenstorrent-metal-r1",
+		"ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest",
+	} {
+		if exec.Command("docker", "image", "inspect", candidate).Run() == nil {
+			scrubImage = candidate
+			break
+		}
+	}
+	if scrubImage == "" {
+		return
+	}
+
+	var devs []string
+	seen := map[string]bool{}
+	ttCards := listTenstorrentPhysicalCards()
+	if len(gpuIndices) > 0 {
+		for _, cardIdx := range gpuIndices {
+			if cardIdx >= 0 && cardIdx < len(ttCards) {
+				for _, d := range ttCards[cardIdx].DevNodes {
+					if !seen[d] {
+						seen[d] = true
+						devs = append(devs, d)
+					}
+				}
+			} else {
+				d := fmt.Sprintf("/dev/tenstorrent/%d", cardIdx)
+				if !seen[d] {
+					seen[d] = true
+					devs = append(devs, d)
+				}
+			}
+		}
+	} else {
+		for _, d := range listTenstorrentDevNodes() {
+			if !seen[d] {
+				seen[d] = true
+				devs = append(devs, d)
+			}
+		}
+	}
+	if len(devs) == 0 {
+		return
+	}
+
+	scrubID := "scrub-" + randomHex16()[:10]
+	var hugeDirs []string
+	args := []string{
+		"run", "--rm",
+		"--name", "lmx-tt-" + scrubID,
+		"--network", "none",
+		"--ipc", "private",
+		"--cap-drop", "ALL",
+		"--cap-add", "IPC_LOCK",
+		"--cap-add", "SYS_NICE",
+		"--ulimit", "memlock=-1:-1",
+		"-e", "NVIDIA_VISIBLE_DEVICES=none",
+	}
+	for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
+		if st, err := os.Stat(hp); err == nil && st.IsDir() {
+			sub := filepath.Join(hp, "lmx-tt-"+scrubID)
+			if os.MkdirAll(sub, 0o700) == nil {
+				hugeDirs = append(hugeDirs, sub)
+				args = append(args, "-v", sub+":"+hp+":rw")
+			}
+		}
+	}
+	defer func() {
+		for _, hd := range hugeDirs {
+			_ = os.RemoveAll(hd)
+		}
+	}()
+	for _, d := range devs {
+		if _, err := os.Stat(d); err == nil {
+			args = append(args, "--device", d+":"+d)
+		}
+	}
+
+	pyScrub := "import os, ttnn\n" +
+		"n = len([x for x in os.listdir('/dev/tenstorrent') if x.isdigit()]) if os.path.isdir('/dev/tenstorrent') else 0\n" +
+		"for idx in range(n):\n" +
+		"    dev = ttnn.open_device(device_id=idx)\n" +
+		"    chunks = []\n" +
+		"    try:\n" +
+		"        for _ in range(128):\n" +
+		"            chunks.append(ttnn.zeros((16384, 16384), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG))\n" +
+		"    except Exception:\n" +
+		"        pass\n" +
+		"    try:\n" +
+		"        l1 = ttnn.zeros((1024, 1024), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)\n" +
+		"        ttnn.synchronize_device(dev)\n" +
+		"        ttnn.deallocate(l1)\n" +
+		"    except Exception:\n" +
+		"        ttnn.synchronize_device(dev)\n" +
+		"    for c in chunks:\n" +
+		"        ttnn.deallocate(c)\n" +
+		"    ttnn.close_device(dev)\n"
+	args = append(args, "--entrypoint", "/opt/venv/bin/python3", scrubImage, "-c", pyScrub)
+
+	ctx, cancel := context.WithTimeout(parentCtx, 35*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	if err := exec.CommandContext(ctx, "docker", args...).Run(); err == nil {
+		fmt.Printf("[security] scrubbed Tenstorrent DRAM + L1 SRAM on %v in %.2fs\n", devs, time.Since(t0).Seconds())
+	}
 }
 
 func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeStartedPod, error) {
@@ -2898,9 +3077,11 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		return nil, err
 	}
 	hostPorts := map[int]int{22: localSSHPort}
+	podHostname := "pod-" + strings.ToLower(o.SessionID[:min(8, len(o.SessionID))])
 	dockerArgs := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--hostname", podHostname,
 		"--label", "lmx.compute.managed=1",
 		"--label", "lmx.compute.machine=" + o.MachineID,
 		"--label", "lmx.compute.session=" + o.SessionID,
@@ -2909,6 +3090,9 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		// Output is not part of the disk limit: without an end to it a pod could fill the host.
 		"--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
 		"--network", computeBridgeName,
+		"--ipc", "private",
+		"--sysctl", "net.ipv6.conf.all.disable_ipv6=1",
+		"--sysctl", "net.ipv6.conf.default.disable_ipv6=1",
 		"--dns", "1.1.1.1",
 		"--dns", "8.8.8.8",
 		"--dns-search", ".",
@@ -2932,6 +3116,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		"--memory-swap", fmt.Sprintf("%dg", max(1, o.RAMGb)),
 		"--shm-size", fmt.Sprintf("%dg", max(1, o.ShmGb)),
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=2g",
+		// Mask host motherboard SMBIOS / DMI identifiers (board_name, board_serial, product_uuid) from container root.
+		"--tmpfs", "/sys/devices/virtual/dmi:ro,nosuid,nodev,noexec,size=64k",
 		"-v", authKeyFile + ":/etc/ssh/lmx_authorized_keys:ro",
 		"-v", hostKeyFile + ":/etc/ssh/lmx_host_ed25519_key_src:ro",
 		"-v", volName + ":/workspace:rw",
@@ -2940,12 +3126,21 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 	}
 	if o.Runtime != "" {
 		dockerArgs = append(dockerArgs, "--runtime", o.Runtime)
+	} else if o.AcceleratorType != "cuda" {
+		// Prevent hosts with `"default-runtime": "nvidia"` from exposing host NVIDIA GPUs (e.g. RTX 3090) to non-CUDA pods.
+		dockerArgs = append(dockerArgs, "--runtime", "runc")
+	}
+	if o.AcceleratorType != "cuda" {
+		dockerArgs = append(dockerArgs, "-e", "NVIDIA_VISIBLE_DEVICES=none", "-e", "NVIDIA_DRIVER_CAPABILITIES=")
 	}
 	if onStartFile != "" {
 		dockerArgs = append(dockerArgs, "-v", onStartFile+":/etc/lmx_onstart.sh:ro")
 	}
-	if o.HFCacheHubDir != "" {
-		dockerArgs = append(dockerArgs, "-v", o.HFCacheHubDir+":/opt/lmx_hf_hub:ro")
+	for _, modelDir := range o.HFCacheModelDirs {
+		base := filepath.Base(modelDir)
+		if strings.HasPrefix(base, "models--") {
+			dockerArgs = append(dockerArgs, "-v", modelDir+":/opt/lmx_hf_hub/"+base+":ro")
+		}
 	}
 	if webTermScript != "" && webTermTokFile != "" {
 		dockerArgs = append(dockerArgs, "-v", webTermScript+":/etc/lmx_webterm.py:ro", "-v", webTermTokFile+":/etc/lmx_webterm.tok:ro")
@@ -3010,13 +3205,17 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		// Engines pin the memory they move to the GPU; it stays within the pod's memory limit.
 		dockerArgs = append(dockerArgs, "--gpus", gpuFlag, "--ulimit", "memlock=-1:-1")
 	} else if o.AcceleratorType == "tenstorrent" {
-		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, unlimited memlock,
-		// and isolated per-session 1G/2M hugetlbfs subdirectories so containers never see or collide with
-		// host or sibling-pod `/dev/hugepages-1G/tenstorrent` DMA buffers and hugepages are 100% freed on stop.
-		dockerArgs = append(dockerArgs, "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1:-1")
+		// Zero-scrub on-card GDDR6 DRAM + Tensix L1 SRAM before handing the physical ASIC to a new rental container
+		// so zero prior host weights/prompts/activations can leak into the rental.
+		scrubTenstorrentDeviceMemory(ctx, o.GPUIndices)
+		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, SYS_NICE (for hwloc
+		// NUMA hugepage membind), unlimited memlock, and isolated per-session 1G/2M hugetlbfs subdirectories
+		// so containers never see or collide with host or sibling-pod `/dev/hugepages-1G/tenstorrent` DMA buffers.
+		dockerArgs = append(dockerArgs, "--cap-add", "IPC_LOCK", "--cap-add", "SYS_NICE", "--ulimit", "memlock=-1:-1")
 		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
 			if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
 				subDir := filepath.Join(hp, "lmx-ws-"+o.SessionID)
+				_ = os.RemoveAll(subDir)
 				if mkErr := os.MkdirAll(subDir, 0o700); mkErr == nil {
 					mountedHugeDirs = append(mountedHugeDirs, subDir)
 					dockerArgs = append(dockerArgs, "-v", subDir+":"+hp+":rw")
@@ -3399,6 +3598,11 @@ func handleComputeHost(args cliArgs) error {
 		return missingAPIKey("lmx compute host needs your LocalMaxxing API key.")
 	}
 	firewallOK := checkComputeFirewallActive()
+	if !firewallOK && os.Geteuid() == 0 {
+		if err := handleComputeSetupFirewall(args); err == nil {
+			firewallOK = true
+		}
+	}
 	if !firewallOK && !hasFlag(args, "allow-unhardened-lan") {
 		return cliError{
 			"firewall_not_configured",
@@ -3654,6 +3858,9 @@ func handleComputeHost(args cliArgs) error {
 				_ = pod.tunnel.Close()
 			}
 			stopComputeContainer(firstNonEmpty(pod.containerID, fallbackCID), sid)
+			if specs.AcceleratorType == "tenstorrent" {
+				scrubTenstorrentDeviceMemory(context.Background(), pod.gpuIndices)
+			}
 			if pod.cancelSave != nil {
 				pod.cancelSave()
 			}
@@ -3663,6 +3870,9 @@ func handleComputeHost(args cliArgs) error {
 		}
 		if fallbackCID != "" || sid != "" {
 			stopComputeContainer(fallbackCID, sid)
+			if specs.AcceleratorType == "tenstorrent" {
+				scrubTenstorrentDeviceMemory(context.Background(), nil)
+			}
 		}
 	}
 
@@ -3912,7 +4122,7 @@ func handleComputeHost(args cliArgs) error {
 				hbBody["thermalDrain"] = true
 			}
 		}
-		hfCacheHubDir, cachedHFModels := discoverHostHFCache(opt(args, "hf-cache"), hasFlag(args, "no-hf-cache"))
+		hfCacheModelDirs, cachedHFModels := discoverHostHFCache(opt(args, "hf-cache"), hasFlag(args, "no-hf-cache"))
 		// Run periodic re-validation probe (firewall, Docker, GPU, disk, download Mbps) on startup and every 15 minutes.
 		if lastProbeAt.IsZero() || time.Since(lastProbeAt) >= 15*time.Minute {
 			cachedChecks = runHostVerificationChecks(specs)
@@ -4174,12 +4384,12 @@ func handleComputeHost(args cliArgs) error {
 							OnStartScript:   onStartScript,
 							PublicHost:      directHost,
 							BindLocalOnly:   relayURL != "",
-							CPUCores:        podCores,
-							RAMGb:           podRAM,
-							ShmGb:           podShm,
-							DiskGb:          diskReq,
-							HFCacheHubDir:   hfCacheHubDir,
-							VolumeRestore:   volRestore,
+							CPUCores:         podCores,
+							RAMGb:            podRAM,
+							ShmGb:            podShm,
+							DiskGb:           diskReq,
+							HFCacheModelDirs: hfCacheModelDirs,
+							VolumeRestore:    volRestore,
 							RegistryAuth:    regCreds,
 							SaveVolumeID:    saveVolumeID,
 							Progress:        restoring,

@@ -18,5 +18,6 @@ case $name in
   sglang) run '~/.local/share/emx/venvs/sglang/bin/python -c "import sglang, torch; print(sglang.__version__, torch.__version__)"; emx engine list | grep sglang; cd /usr/local/cuda && ls include/curand.h lib64/libcudart.so bin/nvcc' ;;
   strata) run '/opt/strata/terminal/bin/strata --help 2>&1 | head -2; test -x /opt/lmx/start.sh' ;;
   unsloth) run 'set -e; jupyter lab --version; python -c "import importlib.metadata as m; print(m.version(\"unsloth\"), m.version(\"torch\"))"' ;;
+  tenstorrent-metal) run 'set -e; test "$(command -v pip)" = /opt/venv/bin/pip; tt-smi -h >/dev/null; jupyter lab --version; python3 -c "import numpy, torch, ttnn, transformers; assert numpy.__version__.startswith(\"1.\"); print(torch.__version__, numpy.__version__, ttnn.__file__)"' ;;
 esac
 echo "$image"

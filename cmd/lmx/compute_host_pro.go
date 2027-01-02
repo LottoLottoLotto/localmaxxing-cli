@@ -219,7 +219,45 @@ func resolveAutoMarketHourlyPrice(baseURL, gpuModel string, gpuCount int) (float
 	return math.Round((0.35*float64(mult))*100) / 100, nil
 }
 
+func parseAllowedRentersCSV(raw string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for part := range strings.SplitSeq(raw, ",") {
+		s := strings.ToLower(strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(part), "@")))
+		if s == "" {
+			continue
+		}
+		if len(s) > 128 || strings.ContainsAny(s, " \t\r\n") {
+			return nil, fmt.Errorf("invalid renter handle %q in --allow-renters", part)
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("--allow-renters cannot be empty (use --allow-renters all to make public)")
+	}
+	if len(out) > 100 {
+		return nil, fmt.Errorf("--allow-renters supports at most 100 usernames")
+	}
+	return out, nil
+}
+
 func applyHostProMachineFields(args cliArgs, payload map[string]any, allowClear bool) error {
+	if ar := strings.TrimSpace(opt(args, "allow-renters")); ar != "" {
+		if strings.EqualFold(ar, "all") || strings.EqualFold(ar, "public") || strings.EqualFold(ar, "none") || strings.EqualFold(ar, "clear") {
+			if allowClear {
+				payload["allowedRenters"] = []string{}
+			}
+		} else {
+			renters, err := parseAllowedRentersCSV(ar)
+			if err != nil {
+				return cliError{"invalid_argument", err.Error(), nil, nil}
+			}
+			payload["allowedRenters"] = renters
+		}
+	}
 	if sp := strings.TrimSpace(opt(args, "spot-price")); sp != "" {
 		if allowClear && (strings.EqualFold(sp, "none") || strings.EqualFold(sp, "off") || strings.EqualFold(sp, "clear") || sp == "0") {
 			payload["spotPricePerHourUsd"] = nil
@@ -855,5 +893,22 @@ func handleComputeSelfTest(args cliArgs) error {
 	}
 
 	stopSelfTestPod()
+	stopWaitDeadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(stopWaitDeadline) {
+		stRes, sErr := fetchJSON("GET", statusURL, key, nil)
+		if sErr == nil {
+			sRaw, _ := json.Marshal(stRes)
+			var sOut struct {
+				Session struct {
+					Status string `json:"status"`
+				} `json:"session"`
+			}
+			_ = json.Unmarshal(sRaw, &sOut)
+			if sOut.Session.Status == "STOPPED" || sOut.Session.Status == "FAILED" {
+				break
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 	return finalize(true, "relay tunnel, container rootfs, /workspace quota fsync, and accelerator passthrough verified", nil)
 }

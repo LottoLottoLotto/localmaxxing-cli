@@ -26,19 +26,27 @@ func findMkfsExt4() string {
 	return ""
 }
 
-func loopHelperImage(preferred string) string {
-	if preferred != "" && exec.Command("docker", "image", "inspect", preferred).Run() == nil {
-		return preferred
+func trustedLoopHelperImage() string {
+	trusted := []string{
+		"ubuntu:24.04",
+		"ubuntu:22.04",
+		"debian:bookworm-slim",
+		"alpine:3.20",
+		"ghcr.io/lottolottolotto/localmaxxing-compute:pytorch-2.14.1-r2",
+		"ghcr.io/lottolottolotto/localmaxxing-compute:tenstorrent-metal-r1",
 	}
-	for _, img := range []string{"ubuntu:24.04", "ubuntu:22.04", "debian:bookworm-slim"} {
+	for _, img := range trusted {
 		if exec.Command("docker", "image", "inspect", img).Run() == nil {
 			return img
 		}
 	}
-	return preferred
+	if exec.Command("docker", "pull", "-q", "alpine:3.20").Run() == nil {
+		return "alpine:3.20"
+	}
+	return ""
 }
 
-func detachLoopDevice(loopDev, helperImg string) {
+func detachLoopDevice(loopDev string) {
 	loopDev = strings.TrimSpace(loopDev)
 	if !strings.HasPrefix(loopDev, "/dev/loop") {
 		return
@@ -48,8 +56,8 @@ func detachLoopDevice(loopDev, helperImg string) {
 			return
 		}
 	}
-	if img := loopHelperImage(helperImg); img != "" {
-		// Bind-mount host /dev so dynamically allocated /dev/loopN nodes (> initial /dev snapshot) are visible.
+	// Security: NEVER pass a renter's untrusted dockerImage to --privileged losetup!
+	if img := trustedLoopHelperImage(); img != "" {
 		_ = exec.Command("docker", "run", "--rm", "--privileged", "--network", "none", "-v", "/dev:/dev", "--entrypoint", "losetup", img, "-d", loopDev).Run()
 	}
 }
@@ -82,11 +90,9 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 							}
 						}
 						if loopDev == "" {
-							helper := loopHelperImage(dockerImage)
+							// Security: NEVER execute a renter-supplied dockerImage with --privileged!
+							helper := trustedLoopHelperImage()
 							if helper != "" {
-								// Bind-mount host /dev (-v /dev:/dev) so when LOOP_CTL_GET_FREE allocates a new
-								// /dev/loopN on host devtmpfs (e.g. /dev/loop16 when snapd holds loop0..14),
-								// losetup inside the container can immediately open /dev/loopN without ENOENT!
 								out, lErr := exec.Command(
 									"docker", "run", "--rm", "--privileged", "--network", "none",
 									"-v", "/dev:/dev",
@@ -99,7 +105,7 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 							}
 						}
 						if strings.HasPrefix(loopDev, "/dev/loop") {
-							_ = os.WriteFile(loopMeta, []byte(loopDev+"\n"+dockerImage+"\n"), 0o600)
+							_ = os.WriteFile(loopMeta, []byte(loopDev+"\n"), 0o600)
 							if out, vErr := exec.Command(
 								"docker", "volume", "create",
 								"--driver", "local",
@@ -110,7 +116,7 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 								_ = out
 								return nil
 							}
-							detachLoopDevice(loopDev, dockerImage)
+							detachLoopDevice(loopDev)
 							_ = os.Remove(loopMeta)
 						}
 					}
@@ -142,14 +148,11 @@ func removeWorkspaceVolume(sessionID string) {
 	loopMeta := filepath.Join(absRoot, sessionID+".loop")
 	imgPath := filepath.Join(absRoot, sessionID+".ext4")
 
-	var loopDev, helperImg string
+	var loopDev string
 	if raw, rErr := os.ReadFile(loopMeta); rErr == nil {
 		parts := strings.Split(strings.TrimSpace(string(raw)), "\n")
 		if len(parts) >= 1 {
 			loopDev = strings.TrimSpace(parts[0])
-		}
-		if len(parts) >= 2 {
-			helperImg = strings.TrimSpace(parts[1])
 		}
 	}
 	if loopDev == "" {
@@ -163,45 +166,54 @@ func removeWorkspaceVolume(sessionID string) {
 
 	_ = exec.Command("docker", "volume", "rm", "-f", volName).Run()
 	if loopDev != "" {
-		detachLoopDevice(loopDev, helperImg)
+		detachLoopDevice(loopDev)
 	}
 	_ = os.Remove(loopMeta)
 	_ = os.Remove(imgPath)
 }
 
-// discoverHostHFCache inspects the host's Hugging Face Hub cache (or --hf-cache override) and returns
-// the host hub directory plus up to 32 valid cached `org/repo` model IDs for read-only pod mounting.
-func discoverHostHFCache(overrideDir string, disabled bool) (string, []string) {
-	if disabled {
-		return "", nil
-	}
-	hubDir := strings.TrimSpace(overrideDir)
-	if hubDir == "" {
-		if hfHome := strings.TrimSpace(os.Getenv("HF_HOME")); hfHome != "" {
-			hubDir = filepath.Join(hfHome, "hub")
-		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-			hubDir = filepath.Join(home, ".cache", "huggingface", "hub")
-		}
-	}
-	if hubDir == "" {
-		return "", nil
+// discoverHostHFCache inspects an EXPLICITLY opted-in `--hf-cache <dir>` directory and returns
+// ONLY validated `models--Org--Repo` subdirectory paths (plus up to 32 `Org/Repo` IDs).
+// Security: NEVER auto-defaults to the host user's personal `$HOME/.cache/huggingface/hub` or `$HF_HOME/hub`,
+// and NEVER mounts the parent directory (so `datasets--*`, `token`, `stored_tokens`, `.locks`, or symlinks
+// escaping the cache root can never leak into a renter container).
+func discoverHostHFCache(explicitDir string, disabled bool) ([]string, []string) {
+	hubDir := strings.TrimSpace(explicitDir)
+	if disabled || hubDir == "" {
+		return nil, nil
 	}
 	absHub, err := filepath.Abs(hubDir)
 	if err != nil {
-		return "", nil
+		return nil, nil
+	}
+	if resolved, rErr := filepath.EvalSymlinks(absHub); rErr == nil {
+		absHub = resolved
+	}
+	home, _ := os.UserHomeDir()
+	// Refuse dangerous broad directories or the host user's personal ~/.cache/huggingface root where HF tokens live.
+	if absHub == "/" || absHub == "/etc" || absHub == "/root" || absHub == "/home" || (home != "" && (absHub == home || absHub == filepath.Join(home, ".ssh") || absHub == filepath.Join(home, ".config"))) {
+		return nil, nil
 	}
 	entries, err := os.ReadDir(absHub)
 	if err != nil {
-		return "", nil
+		return nil, nil
 	}
-	var models []string
+	type pair struct {
+		id  string
+		dir string
+	}
+	var found []pair
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "models--") {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasPrefix(e.Name(), "models--") {
 			continue
 		}
 		repoPath := filepath.Join(absHub, e.Name())
-		snaps, sErr := os.ReadDir(filepath.Join(repoPath, "snapshots"))
-		blobs, bErr := os.ReadDir(filepath.Join(repoPath, "blobs"))
+		realRepo, rErr := filepath.EvalSymlinks(repoPath)
+		if rErr != nil || !strings.HasPrefix(realRepo, absHub+string(os.PathSeparator)) {
+			continue
+		}
+		snaps, sErr := os.ReadDir(filepath.Join(realRepo, "snapshots"))
+		blobs, bErr := os.ReadDir(filepath.Join(realRepo, "blobs"))
 		if sErr != nil || bErr != nil || len(snaps) == 0 || len(blobs) == 0 {
 			continue
 		}
@@ -212,16 +224,24 @@ func discoverHostHFCache(overrideDir string, disabled bool) (string, []string) {
 			continue
 		}
 		modelID := org + "/" + strings.ReplaceAll(repo, "--", "/")
-		models = append(models, modelID)
+		found = append(found, pair{id: modelID, dir: realRepo})
 	}
-	slices.Sort(models)
-	if len(models) > 32 {
-		models = models[:32]
+	slices.SortFunc(found, func(a, b pair) int {
+		return strings.Compare(a.id, b.id)
+	})
+	if len(found) > 32 {
+		found = found[:32]
 	}
-	if len(models) == 0 {
-		return "", nil
+	if len(found) == 0 {
+		return nil, nil
 	}
-	return absHub, models
+	dirs := make([]string, len(found))
+	models := make([]string, len(found))
+	for i, p := range found {
+		dirs[i] = p.dir
+		models[i] = p.id
+	}
+	return dirs, models
 }
 
 // hfCacheBootSnippet links read-only host-cached Hugging Face models (/opt/lmx_hf_hub) into

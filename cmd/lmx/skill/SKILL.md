@@ -177,9 +177,10 @@ lmx compute launch <machineId> --image pytorch/pytorch:@auto --secret HF_TOKEN -
 lmx compute exec <sessionId> --via-api -- nvidia-smi
 lmx compute snapshot <sessionId> --repo ghcr.io/<user>/my-env:v1 --wait
 
-# Host Pro operations (Spot pricing, auto-pricing, idle background jobs, maintenance windows, self-test, CSV ledger):
+# Host Pro operations (Spot pricing, auto-pricing, renter whitelist, idle background jobs, maintenance windows, self-test, CSV ledger):
 lmx compute market-stats --gpu 4090
 lmx compute host --auto-price --spot-price 0.18 --min-gpus 1 --gpu-chunks 1,2,4 --schedule 22:00-08:00 --idle-cmd "emx serve"
+lmx compute update <machineId> --price 0 --allow-renters follower_username
 lmx compute self-test <machineId>
 lmx compute maint schedule <machineId> --at +2h --duration-hours 2 --reason "Driver upgrade"
 lmx compute earnings --days 30 --csv earnings.csv
