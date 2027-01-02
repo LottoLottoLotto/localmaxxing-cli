@@ -33,3 +33,19 @@ func TestLaunchEnvErrorsShowNoValues(t *testing.T) {
 		}
 	}
 }
+
+func TestPodThreadVars(t *testing.T) {
+	got := podThreadVars(14, 1, map[string]string{"MKL_NUM_THREADS": "2"}, []string{"PATH", "OMP_NUM_THREADS"})
+	want := map[string]string{"OPENBLAS_NUM_THREADS": "14", "NUMEXPR_NUM_THREADS": "14", "RAYON_NUM_THREADS": "14"}
+	if !maps.Equal(got, want) {
+		t.Errorf("one GPU: %v", got)
+	}
+	for _, c := range []struct {
+		cores, gpus int
+		threads     string
+	}{{64, 8, "8"}, {4, 8, "1"}, {6, 0, "6"}} {
+		if got := podThreadVars(c.cores, c.gpus, nil, nil)["OMP_NUM_THREADS"]; got != c.threads {
+			t.Errorf("%d cores, %d GPUs: %s threads", c.cores, c.gpus, got)
+		}
+	}
+}
