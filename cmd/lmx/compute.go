@@ -2005,12 +2005,19 @@ func handleComputeHostStats(args cliArgs) error {
 			ZeroFeeRemainingUSD float64 `json:"zeroFeeRemainingUsd"`
 		} `json:"feeTier"`
 		PayoutBalance struct {
-			PayableNowUSD float64 `json:"payableNowUsd"`
-			HeldUSD       float64 `json:"heldUsd"`
-			PaidOutUSD    float64 `json:"paidOutUsd"`
+			PayableNowUSD        float64 `json:"payableNowUsd"`
+			HeldUSD              float64 `json:"heldUsd"`
+			PaidOutUSD           float64 `json:"paidOutUsd"`
+			CreditedToBalanceUSD float64 `json:"creditedToBalanceUsd"`
+			SpendableNowUSD      float64 `json:"spendableNowUsd"`
 		} `json:"payoutBalance"`
 	}
 	_ = json.Unmarshal(raw, &out)
+
+	spendable := out.PayoutBalance.SpendableNowUSD
+	if spendable == 0 && (out.PayoutBalance.PayableNowUSD+out.PayoutBalance.HeldUSD) > 0 {
+		spendable = out.PayoutBalance.PayableNowUSD + out.PayoutBalance.HeldUSD
+	}
 
 	fmt.Printf("LocalMaxxing Compute Host Summary\n")
 	fmt.Printf("  Fee Tier:  %.1f%% fee (you keep %.1f%% · $%.2f left in 0%% promo tier)\n",
@@ -2019,8 +2026,8 @@ func handleComputeHostStats(args cliArgs) error {
 		out.Periods.Last24Hours.NetEarnedUSD, out.Periods.Last24Hours.GPUHours,
 		out.Periods.Last30Days.NetEarnedUSD, out.Periods.Last30Days.GPUHours,
 		out.Periods.AllTime.NetEarnedUSD, out.Periods.AllTime.GPUHours)
-	fmt.Printf("  Payouts:   $%.2f payable now · $%.2f held · $%.2f paid out\n\n",
-		out.PayoutBalance.PayableNowUSD, out.PayoutBalance.HeldUSD, out.PayoutBalance.PaidOutUSD)
+	fmt.Printf("  Earnings:  $%.2f spendable now ($%.2f Stripe-payable · $%.2f held · $%.2f used as credits · $%.2f paid out)\n\n",
+		spendable, out.PayoutBalance.PayableNowUSD, out.PayoutBalance.HeldUSD, out.PayoutBalance.CreditedToBalanceUSD, out.PayoutBalance.PaidOutUSD)
 
 	if len(out.Machines) == 0 {
 		fmt.Println("No compute machines registered under this account.")

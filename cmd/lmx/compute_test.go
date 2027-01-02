@@ -374,6 +374,48 @@ Gathering Information ━━━ 100%
 	if !wantsHelp(parseArgs([]string{"compute", "exec", "-h"})) {
 		t.Fatal("expected `-h` before `--` to trigger lmx help")
 	}
+
+	// 14. `lmx credits` and `lmx credits from-earnings --amount 1.5` talk to /api/v1/credits and /api/credits/from-earnings.
+	var convertedAmount float64
+	credSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/credits":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"balance":            0.0,
+					"spendable_earnings": 6.58,
+					"effective_balance":  6.58,
+					"total_credits":      0.0,
+					"total_usage":        0.0,
+				},
+			})
+		case r.Method == "POST" && r.URL.Path == "/api/credits/from-earnings":
+			var body struct {
+				AmountUSD float64 `json:"amountUsd"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			convertedAmount = body.AmountUSD
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                    true,
+				"convertedUsd":          body.AmountUSD,
+				"balanceUsd":            body.AmountUSD,
+				"remainingSpendableUsd": 6.58 - body.AmountUSD,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer credSrv.Close()
+	if err := handleCredits("", parseArgs([]string{"credits", "--api-url", credSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx credits failed: %v", err)
+	}
+	if err := handleCredits("from-earnings", parseArgs([]string{"credits", "from-earnings", "--amount", "1.5", "--api-url", credSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx credits from-earnings failed: %v", err)
+	}
+	if convertedAmount != 1.5 {
+		t.Fatalf("expected amountUsd=1.5, got %v", convertedAmount)
+	}
 }
 
 func containsStr(haystack, needle string) bool {
