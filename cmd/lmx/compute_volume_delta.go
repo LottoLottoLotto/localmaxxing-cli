@@ -63,6 +63,12 @@ type volumeDeltaSaved struct {
 }
 
 func hostVolumeBlobCacheDir() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		p := filepath.Join(xdg, "localmaxxing", "volume-blobs")
+		if os.MkdirAll(p, 0o700) == nil {
+			return p
+		}
+	}
 	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
 		p := filepath.Join(dir, "localmaxxing", "volume-blobs")
 		if os.MkdirAll(p, 0o700) == nil {

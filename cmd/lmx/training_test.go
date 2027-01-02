@@ -515,7 +515,11 @@ func TestRunEvalRLExecuteUsesDirectArgvWithoutShellInjection(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(argv[0]), "lmx-train-eval-grpo-") || filepath.Ext(argv[0]) != ".py" {
 		t.Fatalf("helper argv[0] = %q, want materialized embedded helper", argv[0])
 	}
-	want := []string{"--manifest", filepath.Join(out, "manifest.json"), "--output-dir", outputOverride, "--resume", "none"}
+	resolvedManifest, err := filepath.EvalSymlinks(filepath.Join(out, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--manifest", resolvedManifest, "--output-dir", outputOverride, "--resume", "none"}
 	for i := range want {
 		if argv[i+1] != want[i] {
 			t.Fatalf("argv[%d] = %q, want %q (full argv %#v)", i+1, argv[i+1], want[i], argv)

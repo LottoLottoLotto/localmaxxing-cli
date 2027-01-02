@@ -87,7 +87,11 @@ func TestModelVerifyDetectsSameSizeMutation(t *testing.T) {
 	if err := handleModelImport(source, args); err != nil {
 		t.Fatal(err)
 	}
-	id := modelArtifactID("", "", source)
+	resolvedSource, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := modelArtifactID("", "", resolvedSource)
 	if err := handleModelVerify(id, args); err != nil {
 		t.Fatal(err)
 	}

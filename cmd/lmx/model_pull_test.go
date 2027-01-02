@@ -297,7 +297,11 @@ func TestModelPullCacheReferenceDoesNotCopyOrModifySource(t *testing.T) {
 	if err := json.Unmarshal(result, &output); err != nil {
 		t.Fatal(err)
 	}
-	if output.Artifact.Managed || output.Artifact.Path != blob || !output.Artifact.UpstreamVerified {
+	resolvedBlob, err := filepath.EvalSymlinks(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.Artifact.Managed || output.Artifact.Path != resolvedBlob || !output.Artifact.UpstreamVerified {
 		t.Fatalf("cache registration = %+v", output.Artifact)
 	}
 	contents, err := os.ReadFile(blob)

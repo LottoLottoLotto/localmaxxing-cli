@@ -186,7 +186,11 @@ func TestModelShowSelection(t *testing.T) {
 	if err := handleModelShow("dir:"+filepath.Join(first, "same"), args); err != nil {
 		t.Fatalf("exact ID: %v", err)
 	}
-	id := modelArtifactID("", "", source)
+	resolvedSource, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := modelArtifactID("", "", resolvedSource)
 	if err := handleModelShow(id[:8], args); err != nil {
 		t.Fatalf("ID prefix: %v", err)
 	}
