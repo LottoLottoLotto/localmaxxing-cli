@@ -32,6 +32,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -152,9 +153,32 @@ func main() {
 		})
 		logger.Info("compute NAT tunnel enabled", "publicHost", computeHost, "proxyDomain", proxyDomain, "rawPorts", rawPorts, "portMin", portMin, "portMax", portMax, "maxTunnels", maxTunnels)
 	}
+	internalSecret := os.Getenv("RELAY_INTERNAL_SECRET")
+	baseInternal := server.InternalHandler()
+	internalHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/compute/exec" {
+			expected := "Bearer " + internalSecret
+			actual := r.Header.Get("Authorization")
+			if len(internalSecret) < 32 || len(actual) != len(expected) || subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized","code":"unauthorized"}`))
+				return
+			}
+			if computeSrv == nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"compute tunnel disabled on relay","code":"relay_not_configured"}`))
+				return
+			}
+			computeSrv.ServeInternalExecHTTP(w, r)
+			return
+		}
+		baseInternal.ServeHTTP(w, r)
+	})
 	servers := []*http.Server{
 		{Addr: publicAddr, Handler: publicHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10},
-		{Addr: internalAddr, Handler: server.InternalHandler(), ReadHeaderTimeout: 15 * time.Second},
+		{Addr: internalAddr, Handler: internalHandler, ReadHeaderTimeout: 15 * time.Second},
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)

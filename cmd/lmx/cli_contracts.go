@@ -69,6 +69,10 @@ var extraOptionNames = map[string]bool{
 	"mmx-bin": true, "no-install": true, "notices": true, "no-notices": true,
 	"emx": true, "no-emx": true, "receptionist": true, "answer": true,
 	"default-route": true, "harness": true, "mcp": true, "emx-bin": true, "gateway-url": true,
+	"where": true, "for-model": true, "sort": true, "explain": true, "curl": true,
+	"secret": true, "secrets": true, "stdin": true,
+	"registry": true, "registry-host": true, "username": true, "token": true, "repo": true,
+	"queue": true, "dir": true, "via-api": true, "schedule": true,
 }
 
 func knownOptionName(name string) bool {

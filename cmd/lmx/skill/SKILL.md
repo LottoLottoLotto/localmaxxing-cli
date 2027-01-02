@@ -157,6 +157,30 @@ lmx speed-test run sglang \
 
 Available fields are `--spec-decoding`, `--spec-method`, `--spec-draft-model`, `--spec-num-tokens`, `--spec-draft-tp`, and `--spec-draft-window-size`. `dflash2`/`draft-dflash2`, `dflash`/`draft-dflash`, and `mtp`/`draft-mtp` are canonicalized to `DFlash2`, `DFlash`, and `MTP`. A DFlash method paired with a draft-model name containing `DFlash2` is recorded as `DFlash2`.
 
+## Compute Rentals & Hosted MCP
+
+Rent raw NVIDIA CUDA, Tenstorrent Blackhole/Wormhole, AMD ROCm, or CPU containers by the hour ($0 bandwidth fees, loopback `ext4` disk quotas, 16 MiB Cloudflare R2 delta volumes, write-only secrets, and authenticated browser terminal):
+
+```bash
+# Search with DSL & rank by verified tok/s per dollar:
+lmx compute ls --where "vram>=24 pcie_width>=8 price<=0.80" --for-model Qwen/Qwen3-32B --sort tok_s_usd
+
+# Store write-only secrets & private registry credentials once:
+lmx compute secret set HF_TOKEN --stdin
+lmx compute registry add --host ghcr.io --username <user> --stdin
+
+# One-command remote script execution (delta-syncs --dir, runs command, tears down on exit):
+lmx compute run --gpu 3090 --dir . --secret HF_TOKEN -- python3 train.py
+
+# Interactive lifecycle, queue-when-busy, HTTPS exec, and live container rootfs snapshot:
+lmx compute launch <machineId> --image pytorch/pytorch:@auto --secret HF_TOKEN --queue 60 --idle-timeout 30 --wait
+lmx compute exec <sessionId> --via-api -- nvidia-smi
+lmx compute snapshot <sessionId> --repo ghcr.io/<user>/my-env:v1 --wait
+lmx compute host --price 0.35 --schedule 22:00-08:00
+```
+
+Agents without a local shell can connect directly to the Hosted Streamable-HTTP MCP server at `https://www.localmaxxing.com/api/mcp` with `Authorization: Bearer $LMX_API_KEY` (see `https://www.localmaxxing.com/agent-setup.md`).
+
 ## Agent-friendly flags
 
 - `--json`: request a final JSON result on stdout.

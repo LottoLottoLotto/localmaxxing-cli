@@ -72,11 +72,19 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeVerify(args)
 	case "volume", "volumes", "vol":
 		return handleComputeVolume(args)
+	case "secret", "secrets":
+		return handleComputeSecret(args)
+	case "registry", "registries":
+		return handleComputeRegistry(args)
+	case "snapshot":
+		return handleComputeSnapshot(args)
+	case "run":
+		return handleComputeRun(args)
 	}
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, status, sessions, ssh, exec, scp, logs, stop, volume, host, stats, update, drain, undrain, rm, install-service, uninstall-service, service-status, verify, or setup-firewall."},
+		[]string{"Use lmx compute ls, launch, run, status, sessions, ssh, exec, scp, snapshot, logs, stop, volume, secret, registry, host, stats, update, drain, undrain, rm, install-service, uninstall-service, service-status, verify, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -98,10 +106,20 @@ func handleComputeList(args cliArgs) error {
 	if hasFlag(args, "online") {
 		qs.Set("onlineOnly", "true")
 	}
+	if w := firstNonEmpty(opt(args, "where"), positional(args, 2)); w != "" {
+		qs.Set("where", w)
+	}
+	if fm := opt(args, "for-model"); fm != "" {
+		qs.Set("forModel", fm)
+	}
+	if s := opt(args, "sort"); s != "" {
+		qs.Set("sort", s)
+	}
 	endpoint := apiURL(args) + "/api/compute/machines"
 	if enc := qs.Encode(); enc != "" {
 		endpoint += "?" + enc
 	}
+	maybePrintComputeExplainOrCurl(args, "GET", endpoint, nil)
 	parsed, err := fetchJSON("GET", endpoint, apiKey(args), nil)
 	if err != nil {
 		return err
@@ -125,8 +143,9 @@ func handleComputeList(args cliArgs) error {
 			PricePerHourUSD float64 `json:"pricePerHourUsd"`
 			Draining        bool    `json:"draining"`
 			AvailableGPUs   int     `json:"availableGpus"`
-			Status          string  `json:"status"`
-			Live            bool    `json:"live"`
+			Status          string   `json:"status"`
+			Live            bool     `json:"live"`
+			TokSPerUSD      *float64 `json:"tokSPerUsd"`
 		} `json:"machines"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -147,6 +166,9 @@ func handleComputeList(args cliArgs) error {
 		price := "Free"
 		if m.PricePerHourUSD > 0 {
 			price = fmt.Sprintf("$%.2f/hr", m.PricePerHourUSD)
+		}
+		if m.TokSPerUSD != nil && *m.TokSPerUSD > 0 {
+			price += fmt.Sprintf(" (%.1f tok/s/$)", *m.TokSPerUSD)
 		}
 		gpu := fmt.Sprintf("%dx %s", m.GPUCount, m.GPUModel)
 		if len(gpu) > 25 {
@@ -362,6 +384,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 	deadline := time.Now().Add(timeout)
 	idFlags := resolveSSHIdentityFlags(args)
 	printer := transferPrinter{json: hasFlag(args, "json")}
+	announcedQueued := false
 
 	for time.Now().Before(deadline) {
 		parsed, err := fetchJSON("GET", endpoint, key, nil)
@@ -374,6 +397,7 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 					SSHPort          int    `json:"sshPort"`
 					SSHHostPublicKey string `json:"sshHostPublicKey"`
 					FailureReason    string `json:"failureReason"`
+					QueueExpiresAt   string `json:"queueExpiresAt"`
 
 					Transfer *transferReport `json:"transfer"`
 				} `json:"session"`
@@ -381,6 +405,11 @@ func waitForComputeSessionReady(args cliArgs, sessionID string, timeout time.Dur
 			_ = json.Unmarshal(raw, &out)
 			printer.print(out.Session.Transfer)
 			switch out.Session.Status {
+			case "QUEUED":
+				if !announcedQueued && !hasFlag(args, "json") {
+					announcedQueued = true
+					fmt.Fprintf(os.Stderr, "Session %s is QUEUED ($0/hr while waiting for free GPU on host)...\n", sessionID)
+				}
 			case "FAILED", "STOPPED":
 				reason := firstNonEmpty(out.Session.FailureReason, strings.ToLower(out.Session.Status))
 				return nil, cliError{"launch_failed", fmt.Sprintf("compute session %s %s (%s)", sessionID, out.Session.Status, reason), nil, map[string]any{"sessionId": sessionID, "status": out.Session.Status, "reason": reason}}
@@ -483,11 +512,26 @@ func handleComputeLaunch(args cliArgs) error {
 		}
 		body["idleTimeoutMinutes"] = n
 	}
+	if qOpt := opt(args, "queue"); qOpt != "" {
+		n, err := strconv.Atoi(qOpt)
+		if err != nil || n < 1 || n > 1440 {
+			return cliError{"invalid_argument", fmt.Sprintf("invalid --queue %q (must be integer minutes 1-1440)", qOpt), nil, nil}
+		}
+		body["queueWaitMinutes"] = n
+	}
+	if secs := parseSecretNamesOpt(args); len(secs) > 0 {
+		body["secretNames"] = secs
+	}
+	if reg := opt(args, "registry"); reg != "" {
+		body["registryAuthId"] = reg
+	}
 	if hasFlag(args, "accept-export-terms") {
 		body["exportControlAttested"] = true
 	}
 
-	parsed, err := fetchJSON("POST", apiURL(args)+"/api/compute/sessions", key, body)
+	endpoint := apiURL(args) + "/api/compute/sessions"
+	maybePrintComputeExplainOrCurl(args, "POST", endpoint, body)
+	parsed, err := fetchJSON("POST", endpoint, key, body)
 	if err != nil {
 		return err
 	}
@@ -687,7 +731,40 @@ func formatRemoteExecCommand(cmdArgs []string) string {
 func handleComputeExec(args cliArgs) error {
 	sessionID := positional(args, 2)
 	if sessionID == "" || len(args.positional) < 4 {
-		return cliError{"missing_argument", "Usage: lmx compute exec <sessionId> [--ssh-key PATH] -- <command...>", nil, nil}
+		return cliError{"missing_argument", "Usage: lmx compute exec <sessionId> [--via-api] [--ssh-key PATH] -- <command...>", nil, nil}
+	}
+	if hasFlag(args, "via-api") || !hasLocalSSHBinary() {
+		key := apiKey(args)
+		if key == "" {
+			return missingAPIKey("lmx compute exec --via-api needs your LocalMaxxing API key.")
+		}
+		endpoint := apiURL(args) + "/api/compute/sessions/" + url.PathEscape(sessionID) + "/exec"
+		payload := map[string]any{
+			"command":        []string{"sh", "-c", formatRemoteExecCommand(args.positional[3:])},
+			"timeoutSeconds": 25,
+		}
+		maybePrintComputeExplainOrCurl(args, "POST", endpoint, payload)
+		res, err := fetchJSON("POST", endpoint, key, payload)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "json") {
+			printJSON(args, res)
+			return nil
+		}
+		raw, _ := json.Marshal(res)
+		var out computetunnel.ExecResponse
+		_ = json.Unmarshal(raw, &out)
+		if out.Stdout != "" {
+			fmt.Print(out.Stdout)
+		}
+		if out.Stderr != "" {
+			fmt.Fprint(os.Stderr, out.Stderr)
+		}
+		if out.ExitCode != 0 {
+			return cliError{"remote_command_failed", fmt.Sprintf("command exited with status %d", out.ExitCode), nil, map[string]any{"exitCode": out.ExitCode}}
+		}
+		return nil
 	}
 	sshHost, sshPort, hostPub, _, err := resolveComputeSSHEndpoint(args, sessionID)
 	if err != nil {
@@ -1482,6 +1559,9 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 		"gpuReady":       gpuOK,
 		"freeDiskGb":     hostFreeDiskGb(),
 	}
+	if bw := measureHostDiskBandwidthMBps(); bw > 0 {
+		res["diskBwMbps"] = bw
+	}
 	if specs.DriverVersion != "" {
 		res["driverVersion"] = specs.DriverVersion
 	}
@@ -1946,7 +2026,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	var hostFlags []string
-	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "price-per-hour", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images"} {
+	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "price-per-hour", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images", "schedule", "hf-cache"} {
 		if v := opt(args, kv); v != "" {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
@@ -2312,6 +2392,7 @@ type computeStartOpts struct {
 	DiskGb          int
 	HFCacheHubDir   string
 	VolumeRestore   *computeVolumeRestoreSpec
+	RegistryAuth    *computeRegistryCreds
 	// Progress follows the restore.
 	Progress *transferProgress
 	// SaveVolumeID is the volume /workspace is saved to when the session ends.
@@ -2393,8 +2474,8 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		if freeGb > 0 && freeGb < minNeeded {
 			return nil, fmt.Errorf("insufficient host disk space (%d GB free, need >= %d GB to pull %s)", freeGb, minNeeded, o.DockerImage)
 		}
-		if out, err := exec.Command("docker", "pull", o.DockerImage).CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("docker pull failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		if err := pullDockerImageWithRegistryAuth(ctx, o.DockerImage, o.RegistryAuth); err != nil {
+			return nil, err
 		}
 	}
 
@@ -3033,6 +3114,10 @@ func handleComputeHost(args cliArgs) error {
 		}
 		maxTempLimit = n
 	}
+	scheduleWin, schedErr := parseHostScheduleWindow(opt(args, "schedule"))
+	if schedErr != nil {
+		return cliError{"invalid_argument", schedErr.Error(), nil, nil}
+	}
 	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
 	machineID := opt(args, "machine-id")
 	// saveOnly: nothing can be rented out, but an earlier run left files to be saved.
@@ -3198,6 +3283,7 @@ func handleComputeHost(args cliArgs) error {
 		gpuIndices     []int
 		lastActiveAt   time.Time
 		lastTunnelUnix int64
+		snapshottingID string
 	}
 	// All of this belongs to this goroutine. Pod starts and volume saves take minutes to hours and run in
 	// their own, which hand back what is to be done about the result as an event.
@@ -3374,11 +3460,29 @@ func handleComputeHost(args cliArgs) error {
 	var lastProbeAt time.Time
 	var cachedChecks map[string]any
 	var cachedNetDownMbps int
+	lastScheduleInWindow := -1 // -1 unknown, 0 outside window (draining), 1 inside window (undrained)
 
 	for {
 		if shuttingDown && len(activePods) == 0 && len(starting) == 0 {
 			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			return nil
+		}
+		if scheduleWin != nil && !shuttingDown && !saveOnly {
+			inWin := 0
+			if scheduleWin.IsActiveAt(time.Now()) {
+				inWin = 1
+			}
+			if inWin != lastScheduleInWindow {
+				wantDrain := inWin == 0
+				if _, dErr := fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(machineID), key, map[string]any{"draining": wantDrain}); dErr == nil {
+					lastScheduleInWindow = inWin
+					if wantDrain {
+						fmt.Printf("[schedule] outside %s -> machine set to DRAINING (active pods finish normally)\n", scheduleWin.Raw)
+					} else {
+						fmt.Printf("[schedule] inside %s -> machine UNDRAINED and accepting bookings\n", scheduleWin.Raw)
+					}
+				}
+			}
 		}
 		// Enforce per-pod lease TTL & workspace disk quota watchdogs.
 		for sid, pod := range activePods {
@@ -3472,6 +3576,9 @@ func handleComputeHost(args cliArgs) error {
 			cachedChecks = runHostVerificationChecks(specs)
 			if len(cachedHFModels) > 0 {
 				cachedChecks["cachedModels"] = cachedHFModels
+			}
+			if scheduleWin != nil {
+				cachedChecks["scheduleWindow"] = scheduleWin.Raw
 			}
 			if mbps := measureOutboundMbps(); mbps > 0 {
 				cachedNetDownMbps = mbps
@@ -3686,6 +3793,7 @@ func handleComputeHost(args cliArgs) error {
 						diskReq = int(d)
 					}
 					volRestore := parseVolumeRestoreSpec(action["volumeRestore"])
+					regCreds := parseRegistryCreds(action["registryAuth"])
 					saveVolumeID := computeStringField(asObject(action["saveVolume"]), "volumeId")
 					slot := allocSlot()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
@@ -3729,6 +3837,7 @@ func handleComputeHost(args cliArgs) error {
 							DiskGb:          diskReq,
 							HFCacheHubDir:   hfCacheHubDir,
 							VolumeRestore:   volRestore,
+							RegistryAuth:    regCreds,
 							SaveVolumeID:    saveVolumeID,
 							Progress:        restoring,
 						})
@@ -3758,6 +3867,9 @@ func handleComputeHost(args cliArgs) error {
 								SessionID:    sid,
 								ProxyToken:   proxyToken,
 								LocalTargets: localTargets,
+								OnExec: func(execCtx context.Context, req computetunnel.ExecRequest) computetunnel.ExecResponse {
+									return runContainerControlExec(execCtx, cid, req)
+								},
 							})
 							dialCancel()
 							if tunErr != nil {
@@ -3882,6 +3994,43 @@ func handleComputeHost(args cliArgs) error {
 						}
 						if asObject(action["saveVolume"]) != nil && pod.volumeID != "" && pod.cancelSave == nil && !pod.ended {
 							startSave(pod)
+						}
+						if snapObj := asObject(action["snapshot"]); snapObj != nil && !pod.ended {
+							reqID := computeStringField(snapObj, "requestId")
+							repo := computeStringField(snapObj, "repo")
+							snapCreds := parseRegistryCreds(snapObj["registryAuth"])
+							if reqID != "" && repo != "" && pod.snapshottingID != reqID {
+								pod.snapshottingID = reqID
+								cid := pod.containerID
+								fmt.Printf("[snapshot] committing & pushing session %s -> %s...\n", sid, repo)
+								_, _ = sendHeartbeat(map[string]any{
+									"snapshotUpdate": map[string]any{
+										"sessionId": sid, "requestId": reqID, "repo": repo, "status": "PUSHING",
+									},
+								})
+								go func() {
+									snapCtx, snapCancel := context.WithTimeout(context.Background(), 20*time.Minute)
+									defer snapCancel()
+									digest, sErr := commitAndPushContainerSnapshot(snapCtx, cid, repo, snapCreds)
+									events <- func() {
+										if sErr != nil {
+											fmt.Fprintf(os.Stderr, "[snapshot] session %s failed: %v\n", sid, sErr)
+											_, _ = sendHeartbeat(map[string]any{
+												"snapshotUpdate": map[string]any{
+													"sessionId": sid, "requestId": reqID, "repo": repo, "status": "FAILED", "error": lastBytes(sErr.Error(), 400),
+												},
+											})
+											return
+										}
+										fmt.Printf("[snapshot] pushed session %s -> %s (%s)\n", sid, repo, digest)
+										_, _ = sendHeartbeat(map[string]any{
+											"snapshotUpdate": map[string]any{
+												"sessionId": sid, "requestId": reqID, "repo": repo, "status": "COMPLETED", "digest": digest,
+											},
+										})
+									}
+								}()
+							}
 						}
 					} else if sid != "" && starting[sid].cancel == nil {
 						// Server believes session is RUNNING, but container is gone (e.g. host rebooted/restarted).

@@ -688,14 +688,31 @@ func (c *Client) LastActivityUnix() int64 {
 	return c.lastActivityUnix.Load()
 }
 
+// ExecRequest describes a bounded non-interactive command execution inside a pod container
+// delivered over control stream port 0 of the host's yamux session.
+type ExecRequest struct {
+	Command        []string `json:"command"`
+	TimeoutSeconds int      `json:"timeoutSeconds,omitempty"`
+}
+
+// ExecResponse is returned by the host daemon after running ExecRequest inside the container.
+type ExecResponse struct {
+	ExitCode  int    `json:"exitCode"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 // DialOptions configures a host-side reverse tunnel connection to lmx-relay.
 type DialOptions struct {
 	RelayURL     string // e.g. wss://compute.localmaxxing.com/compute/tunnel
 	BearerToken  string // host's bhk_ API key (or shared tunnel secret)
 	MachineID    string
 	SessionID    string
-	ProxyToken   string         // optional random token requiring <sessionId>-<proxyToken>-<port>.<proxyDomain>
-	LocalTargets map[int]string // containerPort -> local host addr (e.g. 22 -> "127.0.0.1:22022")
+	ProxyToken   string                                       // optional random token requiring <sessionId>-<proxyToken>-<port>.<proxyDomain>
+	LocalTargets map[int]string                               // containerPort -> local host addr (e.g. 22 -> "127.0.0.1:22022")
+	OnExec       func(ctx context.Context, req ExecRequest) ExecResponse // optional control-stream pod command executor
 }
 
 func normalizeRelayTunnelURL(raw string) string {
@@ -817,7 +834,7 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 					c.activeStreams.Add(-1)
 					c.lastActivityUnix.Store(time.Now().Unix())
 				}()
-				handleHostStream(&activityTrackingConn{Conn: st, lastUnix: &c.lastActivityUnix}, targetsCopy)
+				handleHostStream(&activityTrackingConn{Conn: st, lastUnix: &c.lastActivityUnix}, targetsCopy, opts.OnExec)
 			}(stream)
 		}
 	}()
@@ -841,13 +858,33 @@ func (c *Client) Done() <-chan struct{} {
 	return c.done
 }
 
-func handleHostStream(stream net.Conn, targets map[int]string) {
+func handleHostStream(stream net.Conn, targets map[int]string, onExec func(context.Context, ExecRequest) ExecResponse) {
 	defer stream.Close()
 	var hdr [2]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
 		return
 	}
 	cPort := int(binary.BigEndian.Uint16(hdr[:]))
+	if cPort == 0 {
+		if onExec == nil {
+			_ = json.NewEncoder(stream).Encode(ExecResponse{ExitCode: 126, Error: "host_exec_unsupported"})
+			return
+		}
+		var req ExecRequest
+		if err := json.NewDecoder(io.LimitReader(stream, 64<<10)).Decode(&req); err != nil {
+			_ = json.NewEncoder(stream).Encode(ExecResponse{ExitCode: 126, Error: "invalid_exec_request"})
+			return
+		}
+		timeoutSec := req.TimeoutSeconds
+		if timeoutSec <= 0 || timeoutSec > 25 {
+			timeoutSec = 20
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+		defer cancel()
+		res := onExec(ctx, req)
+		_ = json.NewEncoder(stream).Encode(res)
+		return
+	}
 	addr, ok := targets[cPort]
 	if !ok {
 		return
@@ -916,4 +953,84 @@ func parsePortsHeader(raw string) ([]int, error) {
 		}
 	}
 	return out, nil
+}
+
+// ExecSession executes a bounded command inside the pod for sessionID over yamux control port 0.
+func (s *Server) ExecSession(ctx context.Context, sessionID string, req ExecRequest) (ExecResponse, int) {
+	s.mu.Lock()
+	tun := s.bySession[sessionID]
+	s.mu.Unlock()
+	if tun == nil {
+		return ExecResponse{Error: "Pod tunnel is not connected to relay"}, http.StatusNotFound
+	}
+	select {
+	case <-tun.answered:
+	case <-ctx.Done():
+		return ExecResponse{Error: "Timed out waiting for tunnel handshake"}, http.StatusGatewayTimeout
+	}
+
+	stream, err := tun.ymux.Open()
+	if err != nil {
+		return ExecResponse{Error: "Failed to open control stream to host"}, http.StatusBadGateway
+	}
+	defer stream.Close()
+
+	timeoutSec := req.TimeoutSeconds
+	if timeoutSec <= 0 || timeoutSec > 25 {
+		timeoutSec = 20
+	}
+	req.TimeoutSeconds = timeoutSec
+	_ = stream.SetDeadline(time.Now().Add(time.Duration(timeoutSec+3) * time.Second))
+
+	var portZero [2]byte
+	if _, err := stream.Write(portZero[:]); err != nil {
+		return ExecResponse{Error: "Failed to write control header"}, http.StatusBadGateway
+	}
+	if err := json.NewEncoder(stream).Encode(req); err != nil {
+		return ExecResponse{Error: "Failed to send exec payload"}, http.StatusBadGateway
+	}
+	var resp ExecResponse
+	if err := json.NewDecoder(io.LimitReader(stream, 2<<20)).Decode(&resp); err != nil {
+		return ExecResponse{Error: "Timed out or failed reading exec output from host"}, http.StatusGatewayTimeout
+	}
+	if resp.Error != "" && resp.ExitCode == 126 {
+		return resp, http.StatusNotImplemented
+	}
+	return resp, http.StatusOK
+}
+
+// ServeInternalExecHTTP handles POST /internal/compute/exec from the LocalMaxxing control plane.
+func (s *Server) ServeInternalExecHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "method not allowed", "code": "method_not_allowed"})
+		return
+	}
+	var payload struct {
+		SessionID      string   `json:"sessionId"`
+		Command        []string `json:"command"`
+		TimeoutSeconds int      `json:"timeoutSeconds"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&payload); err != nil || strings.TrimSpace(payload.SessionID) == "" || len(payload.Command) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "sessionId and non-empty command required", "code": "bad_request"})
+		return
+	}
+	res, status := s.ExecSession(r.Context(), strings.TrimSpace(payload.SessionID), ExecRequest{
+		Command:        payload.Command,
+		TimeoutSeconds: payload.TimeoutSeconds,
+	})
+	w.WriteHeader(status)
+	if status != http.StatusOK {
+		code := "exec_failed"
+		if status == http.StatusNotFound {
+			code = "pod_tunnel_offline"
+		} else if status == http.StatusGatewayTimeout {
+			code = "exec_timeout"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": res.Error, "code": code})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(res)
 }

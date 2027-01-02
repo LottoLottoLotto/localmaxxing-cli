@@ -482,3 +482,37 @@ func TestExt4LoopbackWorkspaceQuotaEnforcesENOSPC(t *testing.T) {
 		t.Fatalf("expected .ext4 backing image to be deleted on cleanup")
 	}
 }
+
+func TestHostScheduleWindowAndDiskBandwidth(t *testing.T) {
+	overnight, err := parseHostScheduleWindow("22:00-08:00")
+	if err != nil || overnight == nil {
+		t.Fatalf("parse overnight schedule: %v", err)
+	}
+	if !overnight.IsActiveAt(time.Date(2027, 1, 2, 23, 30, 0, 0, time.Local)) {
+		t.Fatal("expected 23:30 to be active in 22:00-08:00")
+	}
+	if !overnight.IsActiveAt(time.Date(2027, 1, 2, 7, 59, 0, 0, time.Local)) {
+		t.Fatal("expected 07:59 to be active in 22:00-08:00")
+	}
+	if overnight.IsActiveAt(time.Date(2027, 1, 2, 14, 0, 0, 0, time.Local)) {
+		t.Fatal("expected 14:00 to be inactive in 22:00-08:00")
+	}
+
+	daytime, err := parseHostScheduleWindow("09:00-17:30")
+	if err != nil || daytime == nil {
+		t.Fatalf("parse daytime schedule: %v", err)
+	}
+	if !daytime.IsActiveAt(time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)) {
+		t.Fatal("expected 12:00 to be active in 09:00-17:30")
+	}
+	if daytime.IsActiveAt(time.Date(2027, 1, 2, 18, 0, 0, 0, time.Local)) {
+		t.Fatal("expected 18:00 to be inactive in 09:00-17:30")
+	}
+
+	origDiskRoot := computeDiskImageRoot
+	computeDiskImageRoot = t.TempDir()
+	defer func() { computeDiskImageRoot = origDiskRoot }()
+	if bw := measureHostDiskBandwidthMBps(); bw <= 0 {
+		t.Fatalf("expected positive disk write MB/s, got %d", bw)
+	}
+}
