@@ -132,6 +132,7 @@ jobs:
               "--weight-bits", "4.5",
               "--allocated-context", "32768",
               "--read-context", "8192",
+              "--min-tok-s", "15",
               "--json",
           ))
           assert calc["result"]["state"] == "usable", calc
