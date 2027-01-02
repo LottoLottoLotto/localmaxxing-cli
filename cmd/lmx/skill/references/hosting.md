@@ -204,12 +204,17 @@ On <https://www.localmaxxing.com>:
    A rental host key can only connect `lmx rent host`, list your listings and
    publish their models. Do not use your full account key on a host machine.
 
+Hardware is picked from the site's catalog, and a listing cannot be created or
+activated without it: renters see the exact card or chip and its memory. Names
+for the API are in `https://www.localmaxxing.com/api/agent-context` under
+`hardwareOptions`; `hardwareLabel` is an optional note next to it.
+
 Agents with a **full** API key can create the listing through the API
 instead (`tags` is a JSON array encoded as a string):
 
 ```sh
 curl -s https://www.localmaxxing.com/api/rentals -H "Authorization: Bearer $FULL_KEY" -H 'content-type: application/json' -d '{
-  "title": "Qwen3 0.6B on my RTX 3090", "description": "…", "hardwareLabel": "1x RTX 3090 24 GB",
+  "title": "Qwen3 0.6B on my RTX 3090", "description": "…", "hardware": {"hwClass": "DISCRETE_GPU", "gpuName": "NVIDIA GeForce RTX 3090", "gpuCount": 1, "vramGb": 24, "ramGb": 64},
   "maxConcurrency": 4, "accessMode": "PUBLIC", "tags": "[\"qwen\",\"fast\"]",
   "models": [{"model": "qwen3-0.6b-q8", "pricePer1MInputTokens": 0.10, "pricePer1MOutputTokens": 0.40}]}'
 ```
