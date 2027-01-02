@@ -36,8 +36,8 @@ jobs:
           GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/lmx
 
   macos-apple-silicon:
-    name: Apple Silicon Mac Features (macos-15 arm64)
-    runs-on: macos-15
+    name: Apple Silicon Mac Features (macos-latest arm64)
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
