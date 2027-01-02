@@ -401,7 +401,7 @@ func isBooleanOption(key string) bool {
 		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
 		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms", "wait",
 		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start", "volume-ro", "no-s3-path-style",
-		"install", "remove", "http":
+		"install", "remove", "http", "clear-daily", "clear-monthly", "enable", "disable", "save-card", "allow-uncapped-disk", "subkey":
 		return true
 	default:
 		return false
@@ -1310,11 +1310,20 @@ func handleAuthKeys(action, target string, args cliArgs) error {
 		if name == "" {
 			return cliError{"missing_name", "Key creation requires --name or a positional name.", []string{"Run lmx auth keys create --name \"my key\"."}, nil}
 		}
+		if hasFlag(args, "subkey") || opt(args, "limit") != "" {
+			return handleAuthSubkey(name, args)
+		}
 		parsed, err := fetchJSON("POST", base+"/api/keys", key, map[string]any{"name": name})
 		if err != nil {
 			return err
 		}
 		return writeOrPrintJSON("auth_key_created", args, parsed)
+	case "subkey":
+		name := firstNonEmpty(opt(args, "name"), target)
+		if name == "" {
+			return cliError{"missing_name", "Sub-key creation requires --name or a positional name.", []string{"Run lmx auth keys subkey --name worker-1 --limit 1.00 --ttl 4."}, nil}
+		}
+		return handleAuthSubkey(name, args)
 	case "revoke", "delete":
 		id := target
 		if id == "" {
@@ -1326,8 +1335,68 @@ func handleAuthKeys(action, target string, args cliArgs) error {
 		}
 		return writeOrPrintJSON("auth_key_revoked", args, parsed)
 	default:
-		return cliError{"unknown_auth_keys_command", "Unknown auth keys command: " + action, []string{"Use list, create, or revoke."}, nil}
+		return cliError{"unknown_auth_keys_command", "Unknown auth keys command: " + action, []string{"Use list, create, subkey, or revoke."}, nil}
 	}
+}
+
+func handleAuthSubkey(name string, args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("Sub-key minting requires authentication.")
+	}
+	limStr := strings.TrimSpace(strings.TrimPrefix(opt(args, "limit"), "$"))
+	if limStr == "" {
+		return cliError{"missing_limit", "Sub-key minting requires a mandatory spend cap (`--limit <usd>`, e.g. `--limit 1.00`).", nil, nil}
+	}
+	limVal, err := strconv.ParseFloat(limStr, 64)
+	if err != nil || limVal < 0.005 || limVal > 500 {
+		return cliError{"invalid_argument", fmt.Sprintf("Invalid --limit %q (must be between $0.005 and $500).", limStr), nil, nil}
+	}
+	ttlVal := 4.0
+	if ttlStr := strings.TrimSpace(strings.TrimSuffix(opt(args, "ttl"), "h")); ttlStr != "" {
+		v, tErr := strconv.ParseFloat(ttlStr, 64)
+		if tErr != nil || v < 0.05 || v > 72 {
+			return cliError{"invalid_argument", fmt.Sprintf("Invalid --ttl %q (must be between 0.05 and 72 hours).", opt(args, "ttl")), nil, nil}
+		}
+		ttlVal = v
+	}
+	scope := strings.ToLower(strings.TrimSpace(firstNonEmpty(opt(args, "scope"), "compute")))
+	if scope != "compute" && scope != "full" {
+		return cliError{"invalid_argument", fmt.Sprintf("Invalid --scope %q for sub-key (must be 'compute' or 'full').", scope), nil, nil}
+	}
+	base := strings.TrimRight(apiURL(args), "/")
+	body := map[string]any{
+		"name":     name,
+		"scope":    scope,
+		"limitUsd": limVal,
+		"ttlHours": ttlVal,
+	}
+	parsed, err := fetchJSON("POST", base+"/api/v1/keys/subkey", key, body)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "json") {
+		printJSON(args, parsed)
+		return nil
+	}
+	raw, _ := json.Marshal(parsed)
+	var out struct {
+		Key  string `json:"key"`
+		Data struct {
+			ID        string  `json:"id"`
+			Name      string  `json:"name"`
+			Scope     string  `json:"scope"`
+			Limit     float64 `json:"limit"`
+			ExpiresAt string  `json:"expires_at"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	fmt.Printf("Minted attenuated sub-agent API key %s (%s)\n", out.Data.ID, out.Data.Name)
+	fmt.Printf("  Scope:      %s\n", out.Data.Scope)
+	fmt.Printf("  Spend cap:  $%.4f\n", out.Data.Limit)
+	fmt.Printf("  Expires at: %s\n", out.Data.ExpiresAt)
+	fmt.Printf("  Secret:     %s  (shown once)\n", out.Key)
+	return nil
 }
 
 func handleAuthWhoami(args cliArgs) error {

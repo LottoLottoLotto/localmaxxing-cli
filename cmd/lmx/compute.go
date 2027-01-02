@@ -514,6 +514,11 @@ func handleComputeLaunch(args cliArgs) error {
 			body["maxSpendUsd"] = v
 		}
 	}
+	if mm := opt(args, "max-minutes"); mm != "" {
+		if n, err := strconv.Atoi(mm); err == nil && n > 0 {
+			body["maxRuntimeMinutes"] = n
+		}
+	}
 	if blk := opt(args, "block"); blk != "" {
 		n, err := strconv.Atoi(blk)
 		if err != nil || n < 1 || n > 720 {
@@ -1869,7 +1874,8 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return err
 	}
 
-	// Also isolate IPv6 on lmx-compute0 via ip6tables when available.
+	// Also disable IPv6 in-kernel on lmx-compute0 (eliminating link-local fe80:: entirely) and isolate via ip6tables.
+	_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+computeBridgeIfName+"/disable_ipv6", []byte("1\n"), 0o644)
 	if _, err6 := exec.LookPath("ip6tables"); err6 == nil {
 		_ = exec.Command("ip6tables", "-N", "LMX-COMPUTE6-IN").Run()
 		_ = exec.Command("ip6tables", "-F", "LMX-COMPUTE6-IN").Run()
@@ -3502,6 +3508,7 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		webURLs[strconv.Itoa(p)] = urlStr
 	}
 	var mountedHugeDirs []string
+	var mountedHugeVols []string
 	if o.AcceleratorType == "cuda" {
 		gpuFlag := o.GPUs
 		if len(o.GPUIndices) > 0 {
@@ -3517,21 +3524,57 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		// Zero-scrub on-card GDDR6 DRAM + Tensix L1 SRAM before handing the physical ASIC to a new rental container
 		// so zero prior host weights/prompts/activations can leak into the rental.
 		scrubTenstorrentDeviceMemory(ctx, o.GPUIndices)
+		ttCards := listTenstorrentPhysicalCards()
+		totalCards := max(1, len(ttCards))
+		podCards := totalCards
+		if len(o.GPUIndices) > 0 {
+			podCards = len(o.GPUIndices)
+		}
+		// Compute proportional per-pod 1 GiB hugetlbfs superblock cap so a 1-card renter cannot starve sibling cards.
+		total1GPages := totalCards * 2
+		if rawHP, hpErr := os.ReadFile("/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages"); hpErr == nil {
+			if n, pErr := strconv.Atoi(strings.TrimSpace(string(rawHP))); pErr == nil && n > 0 {
+				total1GPages = n
+			}
+		}
+		podHuge1GGb := max(1, (total1GPages*podCards)/totalCards)
+		podHuge2MMb := max(256, 512*podCards)
+
 		// Tenstorrent UMD / TT-Metal / bare-metal `-regen` engines require IPC_LOCK, SYS_NICE (for hwloc
-		// NUMA hugepage membind), unlimited memlock, and isolated per-session 1G/2M hugetlbfs subdirectories
-		// so containers never see or collide with host or sibling-pod `/dev/hugepages-1G/tenstorrent` DMA buffers.
+		// NUMA hugepage membind), unlimited memlock, and isolated per-session size-capped 1G/2M hugetlbfs superblocks.
 		dockerArgs = append(dockerArgs, "--cap-add", "IPC_LOCK", "--cap-add", "SYS_NICE", "--ulimit", "memlock=-1:-1")
-		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
-			if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
-				subDir := filepath.Join(hp, "lmx-ws-"+o.SessionID)
+		type hugeMountSpec struct {
+			containerPath string
+			volName       string
+			opts          string
+		}
+		for _, spec := range []hugeMountSpec{
+			{"/dev/hugepages-1G", "lmx-huge1g-" + o.SessionID, fmt.Sprintf("pagesize=1G,size=%dG,mode=0700", podHuge1GGb)},
+			{"/dev/hugepages", "lmx-huge2m-" + o.SessionID, fmt.Sprintf("pagesize=2M,size=%dM,mode=0700", podHuge2MMb)},
+		} {
+			_ = exec.Command("docker", "volume", "rm", "-f", spec.volName).Run()
+			if exec.Command(
+				"docker", "volume", "create",
+				"--driver", "local",
+				"--opt", "type=hugetlbfs",
+				"--opt", "device=hugetlbfs",
+				"--opt", "o="+spec.opts,
+				spec.volName,
+			).Run() == nil {
+				mountedHugeVols = append(mountedHugeVols, spec.volName)
+				dockerArgs = append(dockerArgs, "-v", spec.volName+":"+spec.containerPath+":rw")
+				continue
+			}
+			// Fallback to isolated 0700 subdirectory if kernel lacks pagesize= hugetlbfs mount option.
+			if st, stErr := os.Stat(spec.containerPath); stErr == nil && st.IsDir() {
+				subDir := filepath.Join(spec.containerPath, "lmx-ws-"+o.SessionID)
 				_ = os.RemoveAll(subDir)
 				if mkErr := os.MkdirAll(subDir, 0o700); mkErr == nil {
 					mountedHugeDirs = append(mountedHugeDirs, subDir)
-					dockerArgs = append(dockerArgs, "-v", subDir+":"+hp+":rw")
+					dockerArgs = append(dockerArgs, "-v", subDir+":"+spec.containerPath+":rw")
 				}
 			}
 		}
-		ttCards := listTenstorrentPhysicalCards()
 		if len(o.GPUIndices) > 0 {
 			seenDevs := map[string]bool{}
 			for _, cardIdx := range o.GPUIndices {
@@ -3581,6 +3624,9 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 		}
 		for _, hd := range mountedHugeDirs {
 			_ = os.RemoveAll(hd)
+		}
+		for _, hv := range mountedHugeVols {
+			_ = exec.Command("docker", "volume", "rm", "-f", hv).Run()
 		}
 		return nil, fmt.Errorf("docker run failed: %v (%s)", err, strings.TrimSpace(stderr.String()))
 	}
@@ -3712,7 +3758,76 @@ type unsavedComputePod struct {
 
 // cleanupOrphanedComputeContainers removes the pods an earlier run left behind, except those whose /workspace
 // has yet to be saved: they are stopped and returned.
-func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
+type persistedComputePodState struct {
+	SessionID      string         `json:"sessionId"`
+	ContainerID    string         `json:"containerId"`
+	DockerImage    string         `json:"dockerImage"`
+	SSHFingerprint string         `json:"sshFingerprint,omitempty"`
+	PortSlot       int            `json:"portSlot"`
+	HostPorts      map[int]int    `json:"hostPorts,omitempty"`
+	ProxyToken     string         `json:"proxyToken,omitempty"`
+	DiskLimitBytes int64          `json:"diskLimitBytes"`
+	VolumeID       string         `json:"volumeId,omitempty"`
+	GPUIndices     []int          `json:"gpuIndices,omitempty"`
+	RunningUpdate  map[string]any `json:"runningUpdate,omitempty"`
+}
+
+func activePodsStatePath(machineID string) string {
+	safeID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(machineID))
+	if safeID == "" {
+		safeID = "default"
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "localmaxxing", "active-pods-"+safeID+".json")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "localmaxxing", "active-pods-"+safeID+".json")
+}
+
+func loadPersistedActivePods(machineID string) map[string]persistedComputePodState {
+	out := map[string]persistedComputePodState{}
+	raw, err := os.ReadFile(activePodsStatePath(machineID))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return out
+	}
+	var list []persistedComputePodState
+	if json.Unmarshal(raw, &list) != nil {
+		return out
+	}
+	for _, item := range list {
+		if item.SessionID != "" && item.ContainerID != "" {
+			out[item.SessionID] = item
+		}
+	}
+	return out
+}
+
+func savePersistedActivePods(machineID string, states []persistedComputePodState) {
+	p := activePodsStatePath(machineID)
+	if len(states) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	raw, err := json.MarshalIndent(states, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, append(raw, '\n'), 0o600) == nil {
+		_ = os.Rename(tmp, p)
+	}
+}
+
+func reattachOrCleanupComputeContainers(machineID, relayURL, bearerKey string) ([]persistedComputePodState, []unsavedComputePod) {
+	persisted := loadPersistedActivePods(machineID)
 	filterArgs := []string{
 		"ps", "-a",
 		"--filter", "label=lmx.compute.managed=1",
@@ -3723,8 +3838,9 @@ func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
 	filterArgs = append(filterArgs, "--format", "{{.ID}}\t{{.Label \"lmx.compute.session\"}}\t{{.Label \"lmx.compute.volume\"}}\t{{.Image}}")
 	out, err := exec.Command("docker", filterArgs...).Output()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
+	var reattached []persistedComputePodState
 	var unsaved []unsavedComputePod
 	for line := range strings.Lines(string(out)) {
 		fields := strings.Split(strings.TrimRight(line, "\n"), "\t")
@@ -3732,6 +3848,17 @@ func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
 			continue
 		}
 		pod := unsavedComputePod{containerID: fields[0], sessionID: fields[1], volumeID: fields[2], image: fields[3]}
+		if saved, ok := persisted[pod.sessionID]; ok && pod.sessionID != "" && containerExitReason(pod.containerID) == "" {
+			saved.ContainerID = pod.containerID
+			if saved.DockerImage == "" {
+				saved.DockerImage = pod.image
+			}
+			if saved.VolumeID == "" {
+				saved.VolumeID = pod.volumeID
+			}
+			reattached = append(reattached, saved)
+			continue
+		}
 		if helpers, err := exec.Command("docker", "ps", "-aq", "--filter", "label=lmx.compute.helper="+pod.sessionID).Output(); err == nil {
 			for _, id := range strings.Fields(string(helpers)) {
 				_ = exec.Command("docker", "rm", "-f", id).Run()
@@ -3746,6 +3873,13 @@ func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
 		fmt.Printf("[cleanup] removing orphaned compute pod %s (session %s) from prior daemon run\n", pod.containerID, pod.sessionID)
 		stopComputeContainer(pod.containerID, pod.sessionID)
 	}
+	_, _ = relayURL, bearerKey
+	return reattached, unsaved
+}
+
+func cleanupOrphanedComputeContainers(machineID string) []unsavedComputePod {
+	savePersistedActivePods(machineID, nil)
+	_, unsaved := reattachOrCleanupComputeContainers(machineID, "", "")
 	return unsaved
 }
 
@@ -3887,6 +4021,9 @@ func stopComputeContainer(containerID, sessionID string) {
 		_ = exec.Command("docker", "rm", "-f", "-v", containerID).Run()
 	}
 	if sessionID != "" {
+		for _, hv := range []string{"lmx-huge1g-" + sessionID, "lmx-huge2m-" + sessionID} {
+			_ = exec.Command("docker", "volume", "rm", "-f", hv).Run()
+		}
 		for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
 			_ = os.RemoveAll(filepath.Join(hp, "lmx-ws-"+sessionID))
 		}
@@ -3926,6 +4063,7 @@ func handleComputeHost(args cliArgs) error {
 	}
 	templatesOnly := hasFlag(args, "templates-only")
 	exitWhenDrained := hasFlag(args, "exit-when-drained")
+	allowUncappedLinuxDiskFallback = hasFlag(args, "allow-uncapped-disk")
 	maxTempLimit := 0
 	if mt := opt(args, "max-temp"); mt != "" {
 		n, mtErr := strconv.Atoi(mt)
@@ -4100,8 +4238,8 @@ func handleComputeHost(args cliArgs) error {
 	idleJob := newIdleBackgroundRunner(opt(args, "idle-cmd"))
 	defer idleJob.StopForRental()
 
-	// Clean up any orphaned managed compute pods for this machine left behind by an unclean daemon crash.
-	unsaved := cleanupOrphanedComputeContainers(machineID)
+	// Re-attach still-running compute pods across daemon restarts/crashes (or clean up stopped/orphaned ones).
+	reattachCandidates, unsaved := reattachOrCleanupComputeContainers(machineID, relayURL, key)
 	for _, other := range unsavedComputeMachines() {
 		if other != machineID {
 			fmt.Fprintf(os.Stderr, "[volume] machine %s left files here that are not saved, unless its host runs as well. Save them: lmx compute host --machine-id %s\n", other, other)
@@ -4111,6 +4249,9 @@ func handleComputeHost(args cliArgs) error {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+	reloadCh := make(chan os.Signal, 1)
+	signal.Notify(reloadCh, syscall.SIGHUP)
+	defer signal.Stop(reloadCh)
 
 	type activeComputePod struct {
 		sessionID      string
@@ -4118,6 +4259,8 @@ func handleComputeHost(args cliArgs) error {
 		dockerImage    string
 		sshFingerprint string
 		portSlot       int
+		hostPorts      map[int]int
+		proxyToken     string
 		tunnel         *computetunnel.Client
 		diskLimitBytes int64
 		leaseExpiresAt time.Time
@@ -4143,6 +4286,28 @@ func handleComputeHost(args cliArgs) error {
 	// All of this belongs to this goroutine. Pod starts and volume saves take minutes to hours and run in
 	// their own, which hand back what is to be done about the result as an event.
 	activePods := map[string]*activeComputePod{}
+	persistActivePods := func() {
+		var states []persistedComputePodState
+		for _, p := range activePods {
+			if p.ended || p.containerID == "" {
+				continue
+			}
+			states = append(states, persistedComputePodState{
+				SessionID:      p.sessionID,
+				ContainerID:    p.containerID,
+				DockerImage:    p.dockerImage,
+				SSHFingerprint: p.sshFingerprint,
+				PortSlot:       p.portSlot,
+				HostPorts:      p.hostPorts,
+				ProxyToken:     p.proxyToken,
+				DiskLimitBytes: p.diskLimitBytes,
+				VolumeID:       p.volumeID,
+				GPUIndices:     p.gpuIndices,
+				RunningUpdate:  p.running,
+			})
+		}
+		savePersistedActivePods(machineID, states)
+	}
 	type startingPod struct {
 		cancel  context.CancelFunc
 		restore *transferProgress // nil when there is no volume to restore
@@ -4161,26 +4326,105 @@ func handleComputeHost(args cliArgs) error {
 		}
 		return 0
 	}
+
+	for _, cand := range reattachCandidates {
+		var podTun *computetunnel.Client
+		if relayURL != "" && len(cand.HostPorts) > 0 && cand.ProxyToken != "" {
+			localTargets := make(map[int]string, len(cand.HostPorts))
+			for cPort, hPort := range cand.HostPorts {
+				localTargets[cPort] = fmt.Sprintf("127.0.0.1:%d", hPort)
+			}
+			cid := cand.ContainerID
+			dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			tun, tunErr := computetunnel.Dial(dialCtx, computetunnel.DialOptions{
+				RelayURL:     relayURL,
+				BearerToken:  key,
+				MachineID:    machineID,
+				SessionID:    cand.SessionID,
+				ProxyToken:   cand.ProxyToken,
+				LocalTargets: localTargets,
+				OnExec: func(execCtx context.Context, req computetunnel.ExecRequest) computetunnel.ExecResponse {
+					return runContainerControlExec(execCtx, cid, req)
+				},
+			})
+			dialCancel()
+			if tunErr != nil {
+				fmt.Fprintf(os.Stderr, "[reattach] tunnel reconnect failed for session %s (%v); cleaning up container\n", cand.SessionID, tunErr)
+				if cand.VolumeID != "" {
+					_ = exec.Command("docker", "stop", "-t", "10", cand.ContainerID).Run()
+					unsaved = append(unsaved, unsavedComputePod{containerID: cand.ContainerID, sessionID: cand.SessionID, volumeID: cand.VolumeID, image: cand.DockerImage})
+				} else {
+					stopComputeContainer(cand.ContainerID, cand.SessionID)
+				}
+				continue
+			}
+			podTun = tun
+		}
+		usedSlots[cand.PortSlot] = true
+		activePods[cand.SessionID] = &activeComputePod{
+			sessionID:      cand.SessionID,
+			containerID:    cand.ContainerID,
+			dockerImage:    cand.DockerImage,
+			sshFingerprint: cand.SSHFingerprint,
+			portSlot:       cand.PortSlot,
+			hostPorts:      cand.HostPorts,
+			proxyToken:     cand.ProxyToken,
+			tunnel:         podTun,
+			diskLimitBytes: cand.DiskLimitBytes,
+			leaseExpiresAt: time.Now().Add(5 * time.Minute),
+			startedAt:      time.Now().Add(-5 * time.Second),
+			running:        cand.RunningUpdate,
+			volumeID:       cand.VolumeID,
+			gpuIndices:     cand.GPUIndices,
+			lastActiveAt:   time.Now(),
+		}
+		fmt.Printf("[reattach] seamlessly re-attached running compute pod %s (session %s) with zero container downtime\n",
+			cand.ContainerID[:min(12, len(cand.ContainerID))], cand.SessionID)
+	}
+	persistActivePods()
+
 	teardownPod := func(sid string, fallbackCID string) {
 		if pod, ok := activePods[sid]; ok {
 			if pod.tunnel != nil {
 				_ = pod.tunnel.Close()
 			}
 			stopComputeContainer(firstNonEmpty(pod.containerID, fallbackCID), sid)
-			if specs.AcceleratorType == "tenstorrent" {
+			delete(usedSlots, pod.portSlot)
+			delete(activePods, sid)
+			persistActivePods()
+			if specs.AcceleratorType == "tenstorrent" && len(pod.gpuIndices) > 0 {
 				scrubTenstorrentDeviceMemory(context.Background(), pod.gpuIndices)
+			} else if specs.AcceleratorType == "tenstorrent" && len(activePods) == 0 {
+				scrubTenstorrentDeviceMemory(context.Background(), nil)
 			}
 			if pod.cancelSave != nil {
 				pod.cancelSave()
 			}
-			delete(usedSlots, pod.portSlot)
-			delete(activePods, sid)
 			return
 		}
 		if fallbackCID != "" || sid != "" {
 			stopComputeContainer(fallbackCID, sid)
 			if specs.AcceleratorType == "tenstorrent" {
-				scrubTenstorrentDeviceMemory(context.Background(), nil)
+				// Only scrub physical cards NOT currently held by active sibling pods!
+				busyCards := map[int]bool{}
+				for _, ap := range activePods {
+					for _, idx := range ap.gpuIndices {
+						busyCards[idx] = true
+					}
+				}
+				if len(busyCards) == 0 && len(activePods) == 0 {
+					scrubTenstorrentDeviceMemory(context.Background(), nil)
+				} else if len(activePods) > 0 {
+					var freeCards []int
+					for idx := 0; idx < max(1, specs.GPUCount); idx++ {
+						if !busyCards[idx] {
+							freeCards = append(freeCards, idx)
+						}
+					}
+					if len(freeCards) > 0 {
+						scrubTenstorrentDeviceMemory(context.Background(), freeCards)
+					}
+				}
 			}
 		}
 	}
@@ -4715,8 +4959,10 @@ func handleComputeHost(args cliArgs) error {
 						hostAddr := firstNonEmpty(directHost, "127.0.0.1")
 						pubSSHPort := localSSHPort
 						var podTunnel *computetunnel.Client
+						var savedProxyToken string
 						if relayURL != "" {
 							proxyToken := randomHex16()[:12]
+							savedProxyToken = proxyToken
 							localTargets := make(map[int]string, len(hostPorts))
 							for cPort, hPort := range hostPorts {
 								localTargets[cPort] = fmt.Sprintf("127.0.0.1:%d", hPort)
@@ -4780,6 +5026,8 @@ func handleComputeHost(args cliArgs) error {
 							dockerImage:    img,
 							sshFingerprint: hostFP,
 							portSlot:       slot,
+							hostPorts:      hostPorts,
+							proxyToken:     savedProxyToken,
 							tunnel:         podTunnel,
 							diskLimitBytes: int64(diskReq) * 1024 * 1024 * 1024,
 							leaseExpiresAt: time.Now().Add(5 * time.Minute),
@@ -4815,6 +5063,7 @@ func handleComputeHost(args cliArgs) error {
 							delete(starting, sid)
 							pod.startedAt, pod.running = time.Now(), update
 							activePods[sid] = pod
+							persistActivePods()
 							if startCtx.Err() != nil {
 								fmt.Printf("[stop] session %s was cancelled while it started\n", sid)
 								teardownPod(sid, cid)
@@ -4934,6 +5183,15 @@ func handleComputeHost(args cliArgs) error {
 			}
 		case event := <-events:
 			event()
+		case <-reloadCh:
+			fmt.Printf("\n[reload] SIGHUP received: preserving %d running pod container(s) on disk for zero-downtime re-attach...\n", len(activePods))
+			persistActivePods()
+			for _, pod := range activePods {
+				if pod.tunnel != nil {
+					_ = pod.tunnel.Close()
+				}
+			}
+			return nil
 		case <-sigCh:
 			if shuttingDown {
 				fmt.Println("\nStopped. Files that are not saved stay on this machine: run `lmx compute host` again to save them.")

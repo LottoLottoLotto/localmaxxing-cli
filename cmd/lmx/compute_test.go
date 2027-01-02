@@ -524,6 +524,80 @@ Gathering Information ━━━ 100%
 	if containsStr(string(afterRemove), "Host lmx-sid_cfg1") || !containsStr(string(afterRemove), "Host my-other-box") {
 		t.Fatalf("unexpected ~/.ssh/config after --remove:\n%s", string(afterRemove))
 	}
+
+	// Verify persisted active pod state round-trip for zero-downtime host daemon re-attachment
+	savePersistedActivePods("m_reattach_1", []persistedComputePodState{
+		{
+			SessionID:      "sid_live_1",
+			ContainerID:    "cid_live_123456",
+			DockerImage:    "ubuntu:24.04",
+			PortSlot:       2,
+			HostPorts:      map[int]int{22: 20222, 7681: 27881},
+			ProxyToken:     "tok123456789",
+			DiskLimitBytes: 20 << 30,
+			GPUIndices:     []int{1},
+		},
+	})
+	loadedPods := loadPersistedActivePods("m_reattach_1")
+	if got, ok := loadedPods["sid_live_1"]; !ok || got.ProxyToken != "tok123456789" || got.HostPorts[22] != 20222 || len(got.GPUIndices) != 1 || got.GPUIndices[0] != 1 {
+		t.Fatalf("unexpected loaded persisted pod state: %+v", loadedPods)
+	}
+	savePersistedActivePods("m_reattach_1", nil)
+	if len(loadPersistedActivePods("m_reattach_1")) != 0 {
+		t.Fatal("expected persisted pod state file to be removed when empty")
+	}
+
+	// Verify lmx credits limits, lmx credits topup, and lmx auth keys subkey CLI commands
+	guardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/credits/settings" && r.Method == http.MethodPatch:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"balanceUsd":           5.0,
+				"spendableEarningsUsd": 2.0,
+				"effectiveBalanceUsd":  7.0,
+				"spendLimits": map[string]any{
+					"dailyLimitUsd":   10.0,
+					"dailyUsedUsd":    0.5,
+					"monthlyLimitUsd": 50.0,
+					"monthlyUsedUsd":  3.25,
+				},
+				"autoReload": map[string]any{"enabled": false, "hasSavedPaymentMethod": false},
+			})
+		case r.URL.Path == "/api/stripe/checkout" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"url":               "https://checkout.stripe.com/c/pay/cs_test_123",
+				"valueUsd":          25.0,
+				"feeUsd":            1.38,
+				"totalUsd":          26.38,
+				"savePaymentMethod": true,
+			})
+		case r.URL.Path == "/api/v1/keys/subkey" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "bhk_subkey_secret_once",
+				"data": map[string]any{
+					"id":         "key_sub_1",
+					"name":       "worker-1",
+					"scope":      "compute",
+					"limit":      0.25,
+					"expires_at": "2027-01-02T21:00:00Z",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer guardSrv.Close()
+
+	if err := handleCredits("limits", parseArgs([]string{"credits", "limits", "--daily", "10", "--monthly", "50", "--api-url", guardSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx credits limits failed: %v", err)
+	}
+	if err := handleCredits("topup", parseArgs([]string{"credits", "topup", "--amount", "25", "--save-card", "--api-url", guardSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx credits topup failed: %v", err)
+	}
+	if err := handleAuthKeys("subkey", "worker-1", parseArgs([]string{"auth", "keys", "subkey", "worker-1", "--limit", "0.25", "--ttl", "2", "--api-url", guardSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx auth keys subkey failed: %v", err)
+	}
 }
 
 func containsStr(haystack, needle string) bool {

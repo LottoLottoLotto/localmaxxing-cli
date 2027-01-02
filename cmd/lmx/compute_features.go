@@ -62,27 +62,42 @@ func detachLoopDevice(loopDev string) {
 	}
 }
 
+var allowUncappedLinuxDiskFallback bool
+
 // createWorkspaceVolume creates `lmx-ws-<sessionID>` backed by a fixed-size sparse loopback ext4 filesystem
-// on Linux (kernel-enforcing exact ENOSPC disk quotas without polling lag), falling back cleanly to a
-// standard Docker named volume when loopback mounting is unavailable (e.g. macOS / nested containers).
+// on Linux (kernel-enforcing exact ENOSPC disk quotas without polling lag). On Linux when diskGb > 0, it fails
+// closed rather than silently falling back to an uncapped volume unless `--allow-uncapped-disk` or
+// `LMX_ALLOW_UNCAPPED_DISK=1` is explicitly set (non-Linux platforms like macOS fall back cleanly).
 func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 	volName := "lmx-ws-" + sessionID
 	_ = os.MkdirAll(computeDiskImageRoot, 0o700)
 
 	if runtime.GOOS == "linux" && diskGb > 0 {
-		if mkfs := findMkfsExt4(); mkfs != "" {
+		var failReason string
+		mkfs := findMkfsExt4()
+		if mkfs == "" {
+			failReason = "mkfs.ext4 not found (install e2fsprogs)"
+		} else {
 			absRoot, err := filepath.Abs(computeDiskImageRoot)
-			if err == nil {
+			if err != nil {
+				failReason = fmt.Sprintf("resolve disk root: %v", err)
+			} else {
 				imgPath := filepath.Join(absRoot, sessionID+".ext4")
 				loopMeta := filepath.Join(absRoot, sessionID+".loop")
 				_ = os.Remove(imgPath)
 				_ = os.Remove(loopMeta)
 				f, createErr := os.OpenFile(imgPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-				if createErr == nil {
+				if createErr != nil {
+					failReason = fmt.Sprintf("create sparse image: %v", createErr)
+				} else {
 					sizeBytes := int64(diskGb) << 30
 					truncErr := f.Truncate(sizeBytes)
 					_ = f.Close()
-					if truncErr == nil && exec.Command(mkfs, "-q", "-F", "-m", "0", imgPath).Run() == nil {
+					if truncErr != nil {
+						failReason = fmt.Sprintf("truncate %d GiB image: %v", diskGb, truncErr)
+					} else if mkErr := exec.Command(mkfs, "-q", "-F", "-m", "0", imgPath).Run(); mkErr != nil {
+						failReason = fmt.Sprintf("mkfs.ext4 failed: %v", mkErr)
+					} else {
 						var loopDev string
 						if os.Geteuid() == 0 {
 							if out, lErr := exec.Command("losetup", "-f", "--show", imgPath).Output(); lErr == nil {
@@ -92,15 +107,19 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 						if loopDev == "" {
 							// Security: NEVER execute a renter-supplied dockerImage with --privileged!
 							helper := trustedLoopHelperImage()
-							if helper != "" {
+							if helper == "" {
+								failReason = "no trusted local helper image available for losetup"
+							} else {
 								out, lErr := exec.Command(
 									"docker", "run", "--rm", "--privileged", "--network", "none",
 									"-v", "/dev:/dev",
 									"-v", absRoot+":"+absRoot+":rw",
 									"--entrypoint", "losetup", helper, "-f", "--show", imgPath,
-								).Output()
+								).CombinedOutput()
 								if lErr == nil {
 									loopDev = strings.TrimSpace(string(out))
+								} else {
+									failReason = fmt.Sprintf("losetup attach failed: %v (%s)", lErr, strings.TrimSpace(string(out)))
 								}
 							}
 						}
@@ -115,6 +134,8 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 							).CombinedOutput(); vErr == nil {
 								_ = out
 								return nil
+							} else {
+								failReason = fmt.Sprintf("docker volume create ext4 on %s failed: %v (%s)", loopDev, vErr, strings.TrimSpace(string(out)))
 							}
 							detachLoopDevice(loopDev)
 							_ = os.Remove(loopMeta)
@@ -124,6 +145,10 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 				}
 			}
 		}
+		if !allowUncappedLinuxDiskFallback && os.Getenv("LMX_ALLOW_UNCAPPED_DISK") != "1" {
+			return fmt.Errorf("kernel-enforced ext4 loopback disk quota failed (%s); refusing to launch uncapped pod (pass --allow-uncapped-disk to override)", failReason)
+		}
+		fmt.Fprintf(os.Stderr, "[warn] loopback ext4 disk quota unavailable for session %s (%s); falling back to standard Docker volume\n", sessionID, failReason)
 	}
 
 	var stderr bytes.Buffer
