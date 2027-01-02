@@ -311,6 +311,8 @@ func runWithArgs(args cliArgs) error {
 		return handleCompute(positional(args, 1), args)
 	case "credits", "balance":
 		return handleCredits(positional(args, 1), args)
+	case "mcp":
+		return handleMCP(positional(args, 1), args)
 	case "mail", "amail":
 		return handleMail(positional(args, 1), args)
 	case "gateway":
@@ -380,7 +382,7 @@ func runWithArgs(args cliArgs) error {
 
 func knownTopLevel(cmd string) bool {
 	switch cmd {
-	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "compute", "credits", "balance", "mail", "amail":
+	case "eval", "speed-test", "report", "auth", "hardware", "setups", "context", "calculate", "model", "profile", "engines", "engine", "server", "endpoint", "kvcache", "skill", "update", "version", "commands", "gateway", "rent", "compute", "credits", "balance", "mcp", "mail", "amail":
 		return true
 	default:
 		return false
@@ -398,7 +400,8 @@ func isBooleanOption(key string) bool {
 		"save-run", "key-stdin", "token-stdin", "no-hf-cache", "service", "no-gateway", "forget", "draft", "strict", "no-upload-datasets", "upload-datasets",
 		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
 		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms", "wait",
-		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start", "volume-ro", "no-s3-path-style":
+		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start", "volume-ro", "no-s3-path-style",
+		"install", "remove", "http":
 		return true
 	default:
 		return false
@@ -658,7 +661,7 @@ func fetchJSONContext(ctx context.Context, method, rawURL, key string, body any)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		hints := []string{}
 		matrixEndpoint := strings.Contains(rawURL, inferenceMatrixEndpoint)
-		computeEndpoint := strings.Contains(rawURL, "/api/compute")
+		computeEndpoint := strings.Contains(rawURL, "/api/compute") || strings.Contains(rawURL, "/api/credits") || strings.Contains(rawURL, "/api/v1/credits") || strings.Contains(rawURL, "/api/mcp")
 		switch res.StatusCode {
 		case 401:
 			hints = append(hints, "Check --api-key or LMX_API_KEY.")
@@ -13382,6 +13385,10 @@ var commandDescriptions = map[string]string{
 	"compute host":            "Host this machine's GPU/accelerator on LocalMaxxing Compute.",
 	"credits":                 "Show your spendable credit balance & hosting earnings, or move hosting earnings into your credit balance ($0 fee).",
 	"credits from-earnings":   "Move un-paid hosting earnings into your spendable credit balance at $0 fee (--amount <usd> or omit for all).",
+	"mcp":                     "Connect coding agents (Antigravity, Claude Code, Cursor, Codex) to the LocalMaxxing Hosted MCP server (setup, test, serve, status).",
+	"mcp setup":               "Auto-configure LocalMaxxing MCP in Antigravity, Cursor, Claude, or all local agent configs (zero manual JSON editing).",
+	"mcp test":                "Run a live end-to-end JSON-RPC handshake and tool check against the LocalMaxxing Hosted MCP server.",
+	"mcp serve":               "Run a local stdio-to-HTTPS MCP JSON-RPC bridge using your saved LocalMaxxing API key (keeps keys out of mcp_config.json).",
 	"mail":                    "Set up AMail (mailmaxxing addresses name@localmaxxing.com, end-to-end encrypted, consent-first) for the mmx client (alias: amail).",
 	"mail token":              "Issue an AMail (mmx) account token (shown once) and print the mmx login and init commands.",
 	"mail account":            "Show your AMail limits, usage and agent addresses.",

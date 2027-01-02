@@ -416,6 +416,114 @@ Gathering Information ━━━ 100%
 	if convertedAmount != 1.5 {
 		t.Fatalf("expected amountUsd=1.5, got %v", convertedAmount)
 	}
+
+	// 15. Network speed formatting, MCP setup/test, and `lmx compute ssh-config --install/--remove`.
+	d29, u44, d1200 := 29, 44, 1200
+	if got := formatNetSpeedShort(&d29, &u44); got != "↓29M/↑44M" {
+		t.Fatalf("unexpected formatNetSpeedShort: %q", got)
+	}
+	if got := formatNetSpeedShort(&d1200, &u44); got != "↓1.2G/↑44M" {
+		t.Fatalf("unexpected formatNetSpeedShort Gbps: %q", got)
+	}
+
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/mcp" || r.Method != "POST" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"protocolVersion": "2025-03-26"}})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"tools": []map[string]any{{"name": "exec_compute_pod"}, {"name": "write_pod_file"}}}})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"content": []map[string]any{{"type": "text", "text": "{}"}}}})
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	if err := handleMCP("setup", parseArgs([]string{"mcp", "setup", "agy", "--api-url", mcpSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx mcp setup failed: %v", err)
+	}
+	if !hasLocalMaxxingMCPEntry(filepath.Join(tmpHome, ".gemini", "config", "mcp_config.json")) {
+		t.Fatal("expected localmaxxing entry in ~/.gemini/config/mcp_config.json")
+	}
+	if err := handleMCP("test", parseArgs([]string{"mcp", "test", "--api-url", mcpSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("lmx mcp test failed: %v", err)
+	}
+
+	batchMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, "[") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"jsonrpc":"2.0","id":10,"result":{"ok":1}},{"jsonrpc":"2.0","id":11,"result":{"ok":2}}]`))
+			return
+		}
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		if _, hasID := obj["id"]; !hasID {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": obj["id"], "result": map[string]any{}})
+	}))
+	defer batchMCP.Close()
+
+	stdioIn := strings.Join([]string{
+		`not-json`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+		`[{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","id":11,"method":"ping"}]`,
+	}, "\n") + "\n"
+	var stdioOut strings.Builder
+	if err := serveMCPStdio(strings.NewReader(stdioIn), &stdioOut, batchMCP.URL, "bhk_test"); err != nil {
+		t.Fatalf("serveMCPStdio failed: %v", err)
+	}
+	outLines := strings.Split(strings.TrimSpace(stdioOut.String()), "\n")
+	if len(outLines) != 3 || !containsStr(outLines[0], "-32700") || !containsStr(outLines[1], `"id":1`) || !strings.HasPrefix(outLines[2], "[") {
+		t.Fatalf("unexpected serveMCPStdio output lines (%d): %v", len(outLines), outLines)
+	}
+
+	sshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"session": map[string]any{
+				"id":               "sid_cfg1",
+				"status":           "RUNNING",
+				"sshHost":          "sid_cfg1-abcdef123456-22.lmxcompute.com",
+				"sshPort":          443,
+				"sshHostPublicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOJ/7xp8g9eW1DFB756BL7zV51TqJuXHgrGNJCTkFE/8",
+			},
+		})
+	}))
+	defer sshSrv.Close()
+	existingSSHCfg := "Host my-other-box\n  HostName 10.0.0.5\n"
+	_ = os.MkdirAll(filepath.Join(tmpHome, ".ssh"), 0o700)
+	_ = os.WriteFile(filepath.Join(tmpHome, ".ssh", "config"), []byte(existingSSHCfg), 0o600)
+	if err := handleCompute("ssh-config", parseArgs([]string{"compute", "ssh-config", "sid_cfg1", "--install", "--api-url", sshSrv.URL, "--api-key", "bhk_test"})); err != nil {
+		t.Fatalf("ssh-config --install failed: %v", err)
+	}
+	afterInstall, _ := os.ReadFile(filepath.Join(tmpHome, ".ssh", "config"))
+	if !containsStr(string(afterInstall), "Host lmx-sid_cfg1") || !containsStr(string(afterInstall), "Host my-other-box") {
+		t.Fatalf("unexpected ~/.ssh/config after --install:\n%s", string(afterInstall))
+	}
+	if err := handleCompute("ssh-config", parseArgs([]string{"compute", "ssh-config", "sid_cfg1", "--remove"})); err != nil {
+		t.Fatalf("ssh-config --remove failed: %v", err)
+	}
+	afterRemove, _ := os.ReadFile(filepath.Join(tmpHome, ".ssh", "config"))
+	if containsStr(string(afterRemove), "Host lmx-sid_cfg1") || !containsStr(string(afterRemove), "Host my-other-box") {
+		t.Fatalf("unexpected ~/.ssh/config after --remove:\n%s", string(afterRemove))
+	}
 }
 
 func containsStr(haystack, needle string) bool {

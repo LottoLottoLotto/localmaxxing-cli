@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +41,8 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeLaunch(args)
 	case "ssh":
 		return handleComputeSSH(args)
+	case "ssh-config":
+		return handleComputeSSHConfig(args)
 	case "exec":
 		return handleComputeExec(args)
 	case "ssh-proxy":
@@ -151,11 +155,13 @@ func handleComputeList(args cliArgs) error {
 			DiskGb          int     `json:"diskGb"`
 			PricePerHourUSD float64 `json:"pricePerHourUsd"`
 			Draining        bool    `json:"draining"`
-			AvailableGPUs   int     `json:"availableGpus"`
+			AvailableGPUs   int      `json:"availableGpus"`
 			Status          string   `json:"status"`
 			Live            bool     `json:"live"`
 			Restricted      bool     `json:"restricted"`
 			TokSPerUSD      *float64 `json:"tokSPerUsd"`
+			NetDownMbps     *int     `json:"netDownMbps"`
+			NetUpMbps       *int     `json:"netUpMbps"`
 		} `json:"machines"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -165,7 +171,7 @@ func handleComputeList(args cliArgs) error {
 		fmt.Println("No compute machines listed yet. Run `lmx compute host` to list yours.")
 		return nil
 	}
-	fmt.Printf("%-26s %-10s %-26s %-10s %-14s %s\n", "ID", "STATUS", "GPU", "VRAM", "SPECS", "PRICE")
+	fmt.Printf("%-26s %-10s %-26s %-10s %-14s %-13s %s\n", "ID", "STATUS", "GPU", "VRAM", "SPECS", "NET", "PRICE")
 	for _, m := range resp.Machines {
 		st := m.Status
 		if m.Live && m.Draining {
@@ -187,11 +193,40 @@ func handleComputeList(args cliArgs) error {
 		if len(gpu) > 25 {
 			gpu = gpu[:25]
 		}
-		fmt.Printf("%-26s %-10s %-26s %-10s %-14s %s\n",
+		netLabel := formatNetSpeedShort(m.NetDownMbps, m.NetUpMbps)
+		fmt.Printf("%-26s %-10s %-26s %-10s %-14s %-13s %s\n",
 			m.ID, st, gpu, fmt.Sprintf("%d GB", m.VRAMGb),
-			fmt.Sprintf("%dc/%dG/%dG", m.CPUCores, m.RAMGb, m.DiskGb), price)
+			fmt.Sprintf("%dc/%dG/%dG", m.CPUCores, m.RAMGb, m.DiskGb), netLabel, price)
 	}
 	return nil
+}
+
+func formatMbpsCompact(mbps int) string {
+	if mbps >= 1000 {
+		return fmt.Sprintf("%.1fG", float64(mbps)/1000.0)
+	}
+	return fmt.Sprintf("%dM", mbps)
+}
+
+func formatNetSpeedShort(down, up *int) string {
+	d := 0
+	if down != nil && *down > 0 {
+		d = *down
+	}
+	u := 0
+	if up != nil && *up > 0 {
+		u = *up
+	}
+	if d > 0 && u > 0 {
+		return fmt.Sprintf("↓%s/↑%s", formatMbpsCompact(d), formatMbpsCompact(u))
+	}
+	if d > 0 {
+		return fmt.Sprintf("↓%s", formatMbpsCompact(d))
+	}
+	if u > 0 {
+		return fmt.Sprintf("↑%s", formatMbpsCompact(u))
+	}
+	return "—"
 }
 
 func handleComputeSessions(args cliArgs) error {
@@ -649,13 +684,47 @@ func handleComputeSSHProxy(args cliArgs) error {
 	if host == "" {
 		return cliError{"missing_argument", `Usage: ssh -o ProxyCommand="lmx compute ssh-proxy %h" root@<sshHost>`, nil, nil}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	conn, err := computetunnel.DialSSH(ctx, host, os.Getenv("LMX_COMPUTE_RELAY_URL"))
-	cancel()
-	if err != nil {
-		return err
+	relayOverride := os.Getenv("LMX_COMPUTE_RELAY_URL")
+	var conn net.Conn
+	var firstByte [1]byte
+	hasFirstByte := false
+	for attempt := 0; attempt < 5; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		c, err := computetunnel.DialSSH(ctx, host, relayOverride)
+		cancel()
+		if err != nil {
+			if attempt < 4 {
+				time.Sleep(400 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		// Wait briefly for sshd's initial "SSH-2.0-..." banner byte; if the container's sshd was still
+		// binding when yamux opened the stream, we get an immediate 0-byte EOF and can safely redial
+		// before consuming any bytes from os.Stdin.
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, rErr := c.Read(firstByte[:])
+		_ = c.SetReadDeadline(time.Time{})
+		if n == 1 {
+			conn = c
+			hasFirstByte = true
+			break
+		}
+		_ = c.Close()
+		if attempt == 4 {
+			if rErr != nil && rErr != io.EOF {
+				return rErr
+			}
+			return fmt.Errorf("remote sshd closed connection before banner on %s", host)
+		}
+		time.Sleep(400 * time.Millisecond)
 	}
 	defer conn.Close()
+	if hasFirstByte {
+		if _, err := os.Stdout.Write(firstByte[:]); err != nil {
+			return nil
+		}
+	}
 	// Either side ending ends the connection: ssh closes stdin only when it is done.
 	done := make(chan error, 2)
 	go func() { _, err := io.Copy(conn, os.Stdin); done <- err }()
@@ -706,6 +775,162 @@ func handleComputeSSH(args cliArgs) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func removeInstalledSSHConfigBlock(sessionID string) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || sessionID == "" {
+		return false, nil
+	}
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false, nil
+	}
+	beginMarker := "# BEGIN LMX COMPUTE " + sessionID
+	endMarker := "# END LMX COMPUTE " + sessionID
+	text := string(raw)
+	bIdx := strings.Index(text, beginMarker)
+	if bIdx < 0 {
+		return false, nil
+	}
+	eIdx := strings.Index(text[bIdx:], endMarker)
+	if eIdx < 0 {
+		return false, nil
+	}
+	endPos := bIdx + eIdx + len(endMarker)
+	for endPos < len(text) && (text[endPos] == '\r' || text[endPos] == '\n') {
+		endPos++
+	}
+	updated := strings.TrimRight(text[:bIdx], "\n")
+	rest := strings.TrimLeft(text[endPos:], "\n")
+	if updated != "" && rest != "" {
+		updated = updated + "\n\n" + rest
+	} else {
+		updated = updated + rest
+	}
+	if updated != "" && !strings.HasSuffix(updated, "\n") {
+		updated += "\n"
+	}
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func handleComputeSSHConfig(args cliArgs) error {
+	sessionID := positional(args, 2)
+	if sessionID == "" {
+		return cliError{"missing_argument", "Usage: lmx compute ssh-config <sessionId> [--install | --remove]", nil, nil}
+	}
+	if hasFlag(args, "remove") {
+		removed, err := removeInstalledSSHConfigBlock(sessionID)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "json") {
+			printJSON(args, map[string]any{"removed": removed, "hostAlias": "lmx-" + sessionID})
+			return nil
+		}
+		if removed {
+			fmt.Printf("Removed Host lmx-%s from ~/.ssh/config\n", sessionID)
+		} else {
+			fmt.Printf("Host lmx-%s was not present in ~/.ssh/config\n", sessionID)
+		}
+		return nil
+	}
+
+	sshHost, sshPort, hostPub, _, err := resolveComputeSSHEndpoint(args, sessionID)
+	if err != nil {
+		return err
+	}
+	// Trigger creation of pinned known_hosts file via sessionKnownHostsOptions
+	khOpts := sessionKnownHostsOptions(sessionID, sshHost, sshPort, hostPub)
+	var khFile string
+	strictVal := "accept-new"
+	for i := 0; i+1 < len(khOpts); i++ {
+		if khOpts[i] == "-o" {
+			if after, ok := strings.CutPrefix(khOpts[i+1], "UserKnownHostsFile="); ok {
+				khFile = after
+			} else if after, ok := strings.CutPrefix(khOpts[i+1], "StrictHostKeyChecking="); ok {
+				strictVal = after
+			}
+		}
+	}
+	privPath, _, _ := resolveDefaultComputeSSHKeyPair(opt(args, "ssh-key"), true)
+	selfExe, err := os.Executable()
+	if err != nil || selfExe == "" {
+		selfExe = "lmx"
+	}
+	alias := "lmx-" + sessionID
+	var b strings.Builder
+	fmt.Fprintf(&b, "# BEGIN LMX COMPUTE %s\n", sessionID)
+	fmt.Fprintf(&b, "Host %s\n", alias)
+	fmt.Fprintf(&b, "  HostName %s\n", sshHost)
+	fmt.Fprintf(&b, "  User root\n")
+	fmt.Fprintf(&b, "  Port %d\n", sshPort)
+	if computetunnel.IsSSHHost(sessionID, sshHost, sshPort) {
+		fmt.Fprintf(&b, "  ProxyCommand %s compute ssh-proxy %%h\n", strings.ReplaceAll(shellQuote(selfExe), "%", "%%"))
+	}
+	if privPath != "" {
+		fmt.Fprintf(&b, "  IdentityFile %s\n", shellQuote(privPath))
+		fmt.Fprintf(&b, "  IdentitiesOnly yes\n")
+	}
+	if khFile != "" {
+		fmt.Fprintf(&b, "  UserKnownHostsFile %s\n", shellQuote(khFile))
+		fmt.Fprintf(&b, "  StrictHostKeyChecking %s\n", strictVal)
+	}
+	fmt.Fprintf(&b, "# END LMX COMPUTE %s\n", sessionID)
+	block := b.String()
+
+	installedPath := ""
+	if hasFlag(args, "install") {
+		home, hErr := os.UserHomeDir()
+		if hErr != nil || home == "" {
+			return fmt.Errorf("resolve home directory: %w", hErr)
+		}
+		sshDir := filepath.Join(home, ".ssh")
+		if mkErr := os.MkdirAll(sshDir, 0o700); mkErr != nil {
+			return mkErr
+		}
+		_, _ = removeInstalledSSHConfigBlock(sessionID)
+		cfgPath := filepath.Join(sshDir, "config")
+		existing, _ := os.ReadFile(cfgPath)
+		prefix := strings.TrimRight(string(existing), "\n")
+		var combined string
+		if prefix != "" {
+			combined = prefix + "\n\n" + block
+		} else {
+			combined = block
+		}
+		if wErr := os.WriteFile(cfgPath, []byte(combined), 0o600); wErr != nil {
+			return wErr
+		}
+		installedPath = cfgPath
+	}
+
+	vscodeCmd := fmt.Sprintf("code --folder-uri vscode-remote://ssh-remote+%s/workspace", alias)
+	cursorCmd := fmt.Sprintf("cursor --folder-uri vscode-remote://ssh-remote+%s/workspace", alias)
+	if hasFlag(args, "json") {
+		printJSON(args, map[string]any{
+			"hostAlias":     alias,
+			"configBlock":   block,
+			"installedPath": installedPath,
+			"vscodeCommand": vscodeCmd,
+			"cursorCommand": cursorCmd,
+		})
+		return nil
+	}
+	if installedPath != "" {
+		fmt.Printf("Installed SSH alias %s into %s\n", alias, installedPath)
+		fmt.Printf("  Terminal: ssh %s\n", alias)
+		fmt.Printf("  VS Code:  %s\n", vscodeCmd)
+		fmt.Printf("  Cursor:   %s\n", cursorCmd)
+		return nil
+	}
+	fmt.Print(block)
+	fmt.Printf("\n# Tip: run `lmx compute ssh-config %s --install` to add this alias automatically for VS Code / Cursor Remote-SSH.\n", sessionID)
+	return nil
 }
 
 func shellQuotePOSIX(arg string) string {
@@ -920,6 +1145,7 @@ func handleComputeStop(args cliArgs) error {
 	if err != nil {
 		return err
 	}
+	_, _ = removeInstalledSSHConfigBlock(sessionID)
 	stopped, saved := false, false
 	if hasFlag(args, "wait") {
 		deadline := time.Now().Add(volumeWaitLimit(args))
@@ -1773,16 +1999,76 @@ func readContainerSSHFingerprint(containerID string) string {
 	return ""
 }
 
-func measureOutboundMbps() int {
-	client := &http.Client{Timeout: 5 * time.Second}
-	t0 := time.Now()
-	resp, err := client.Get("https://speed.cloudflare.com/__down?bytes=2000000")
+// speedProbeHTTPClient uses an HTTP/1.1 connection pool so 4 parallel TCP sockets each open independent
+// congestion windows (instead of multiplexing over 1 HTTP/2 TCP flow), and reuses warm TLS sessions.
+var speedProbeHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+		ForceAttemptHTTP2:   false,
+	},
+}
+
+func warmCloudflareSpeedEdge() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://speed.cloudflare.com/__down?bytes=1024", nil)
 	if err != nil {
-		return 0
+		return
 	}
-	defer resp.Body.Close()
-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil || n < 100_000 {
+	resp, err := speedProbeHTTPClient.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
+func measureOutboundMbps() int {
+	// Warm DNS + TLS handshake first so cold-start latency (~300-500ms) never caps 1 Gbps fiber probes at ~40 Mbps.
+	warmCloudflareSpeedEdge()
+
+	const streams = 4
+	const perStreamBytes = 25_000_000 // up to 100 MB total across 4 parallel TCP streams, time-boxed to 2.6s
+	ctx, cancel := context.WithTimeout(context.Background(), 2600*time.Millisecond)
+	defer cancel()
+
+	var totalBytes atomic.Int64
+	var wg sync.WaitGroup
+	t0 := time.Now()
+	for range streams {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", perStreamBytes), nil)
+			if err != nil {
+				return
+			}
+			resp, err := speedProbeHTTPClient.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return
+			}
+			buf := make([]byte, 64*1024)
+			for {
+				n, rErr := resp.Body.Read(buf)
+				if n > 0 {
+					totalBytes.Add(int64(n))
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	n := totalBytes.Load()
+	if n < 100_000 {
 		return 0
 	}
 	sec := time.Since(t0).Seconds()
@@ -2480,6 +2766,7 @@ func handleComputeVerify(args cliArgs) error {
 	allocCores, allocRAM, _, allocDisk := allocatablePodResources(specs, overrideCores, overrideRAM, overrideDisk)
 	checks := runHostVerificationChecks(specs)
 	downMbps := measureOutboundMbps()
+	upMbps := measureUploadMbps()
 	passed := checks["firewallActive"] == true && checks["dockerReady"] == true && checks["gpuReady"] == true && hostFreeDiskGb() >= 5
 	out := map[string]any{
 		"passed":      passed,
@@ -2487,6 +2774,7 @@ func handleComputeVerify(args cliArgs) error {
 		"allocatable": map[string]any{"cpuCores": allocCores, "ramGb": allocRAM, "diskGb": allocDisk},
 		"checks":      checks,
 		"netDownMbps": downMbps,
+		"netUpMbps":   upMbps,
 	}
 	if hasFlag(args, "json") {
 		printJSON(args, out)
@@ -2505,8 +2793,8 @@ func handleComputeVerify(args cliArgs) error {
 	if checks["deviceInUseOnHost"] == true {
 		fmt.Printf("  Note:            /dev/tenstorrent/* is currently held open by a local host process (stop ttmx/vLLM before exclusive TT-Metal rentals)\n")
 	}
-	if downMbps > 0 {
-		fmt.Printf("  Download Speed:  %d Mbps\n", downMbps)
+	if downMbps > 0 || upMbps > 0 {
+		fmt.Printf("  Network Speed:   ↓ %d Mbps down · ↑ %d Mbps up\n", downMbps, upMbps)
 	}
 	if passed {
 		fmt.Println("  Result:          VERIFIED READY")

@@ -1,12 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -175,21 +176,68 @@ func gzipReader(source io.Reader) (compressed *io.PipeReader, done <-chan struct
 	return reader, finished
 }
 
-// measureUploadMbps is the upload speed to a nearby server, or 0: what there is to go by before the first save.
+type zeroCountingReader struct {
+	remaining int64
+	counted   *atomic.Int64
+}
+
+func (r *zeroCountingReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > r.remaining {
+		n = r.remaining
+	}
+	clear(p[:n])
+	r.remaining -= n
+	r.counted.Add(n)
+	return int(n), nil
+}
+
+// measureUploadMbps measures warm multi-stream upload throughput to a nearby Cloudflare edge (4 parallel
+// HTTP/1.1 TCP flows, time-boxed to 3.0s so asymmetric home connections don't stall and 1 Gbps+ fiber isn't
+// artificially capped by single-stream slow-start or TLS handshake overhead).
 func measureUploadMbps() int {
-	const size = 4_000_000
-	client := &http.Client{Timeout: 10 * time.Second}
+	warmCloudflareSpeedEdge()
+
+	const streams = 4
+	const perStreamBytes = 8_000_000 // up to 32 MB total across 4 streams
+	ctx, cancel := context.WithTimeout(context.Background(), 3000*time.Millisecond)
+	defer cancel()
+
+	var sentBytes atomic.Int64
+	var okStreams atomic.Int32
+	var wg sync.WaitGroup
 	started := time.Now()
-	resp, err := client.Post("https://speed.cloudflare.com/__up", "application/octet-stream", strings.NewReader(strings.Repeat("0", size)))
-	if err != nil {
+	for range streams {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := &zeroCountingReader{remaining: perStreamBytes, counted: &sentBytes}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://speed.cloudflare.com/__up", body)
+			if err != nil {
+				return
+			}
+			req.ContentLength = perStreamBytes
+			req.Header.Set("Content-Type", "application/octet-stream")
+			resp, err := speedProbeHTTPClient.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if resp.StatusCode == http.StatusOK {
+				okStreams.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	total := sentBytes.Load()
+	if total < 100_000 {
 		return 0
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return 0
-	}
-	return megabits(size, time.Since(started))
+	return megabits(total, time.Since(started))
 }
 
 func megabits(bytes int64, elapsed time.Duration) int {

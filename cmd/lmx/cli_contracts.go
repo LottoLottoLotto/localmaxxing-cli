@@ -77,7 +77,7 @@ var extraOptionNames = map[string]bool{
 	"min-gpus": true, "gpu-chunks": true, "available-until": true, "alert-webhook": true,
 	"at": true, "starts-at": true, "duration-hours": true, "duration": true, "reason": true,
 	"days": true, "csv": true, "bundle": true, "no-bundle": true, "verified": true,
-	"amount": true,
+	"amount": true, "install": true, "remove": true, "http": true,
 }
 
 func knownOptionName(name string) bool {
@@ -285,7 +285,7 @@ func commandAuthentication(name string) string {
 	switch {
 	case strings.HasPrefix(name, "report create"), strings.HasPrefix(name, "report edit"), strings.HasPrefix(name, "report image"), strings.HasPrefix(name, "report publish"), strings.HasPrefix(name, "report unpublish"), strings.HasPrefix(name, "report delete"):
 		return "required"
-	case strings.HasPrefix(name, "auth keys"), strings.Contains(name, "submit"), name == "setups", strings.HasPrefix(name, "setups "), name == "rent host", name == "rent connect", name == "rent publish", name == "rent stats", name == "credits", strings.HasPrefix(name, "credits "), name == "mail token", name == "mail account", name == "mail revoke", name == "mail setup":
+	case strings.HasPrefix(name, "auth keys"), strings.Contains(name, "submit"), name == "setups", strings.HasPrefix(name, "setups "), name == "rent host", name == "rent connect", name == "rent publish", name == "rent stats", name == "credits", strings.HasPrefix(name, "credits "), name == "mcp", strings.HasPrefix(name, "mcp "), name == "mail token", name == "mail account", name == "mail revoke", name == "mail setup":
 		return "required"
 	case name == "auth", name == "report", name == "report list", name == "report show", name == "eval lm-eval", name == "rent", name == "rent list":
 		return "optional"
@@ -314,8 +314,10 @@ func commandSideEffects(name string) []string {
 		return []string{"holds an outbound relay connection and serves renter requests to the local target (only POST /v1/chat/completions, /v1/completions, /v1/embeddings and GET /v1/models, advertised models only) until Ctrl-C, which drains in-flight requests"}
 	case name == "rent connect":
 		return []string{"listens on a local port (loopback by default) and forwards POST /v1/chat/completions, /v1/completions, /v1/embeddings and GET /v1/models to the rental proxy with your API key; refuses other Host headers and browser (Origin) requests; renter requests spend credits"}
-	case name == "rent list", name == "rent stats", name == "mail account", name == "credits":
+	case name == "rent list", name == "rent stats", name == "mail account", name == "credits", name == "mcp", name == "mcp test", name == "mcp serve":
 		return []string{"performs a read-only network request"}
+	case name == "mcp setup":
+		return []string{"writes the LocalMaxxing MCP entry into local coding-agent mcp_config.json files"}
 	case name == "credits from-earnings":
 		return []string{"moves un-paid hosting earnings into your spendable credit balance ($0 fee)"}
 	case name == "mail token":
