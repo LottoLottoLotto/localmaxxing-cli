@@ -15,7 +15,7 @@ case $name in
   comfyui) run 'set -e; cd /opt/ComfyUI; timeout 180 python main.py --cpu --quick-test-for-ci --base-directory /tmp/c 2>&1 | tail -3' ;;
   llama-cpp) run 'llama-server --version 2>&1 | grep version' ;;
   vllm) run 'python3 -c "import vllm; print(vllm.__version__)"; command -v vllm' ;;
-  sglang) run '~/.local/share/emx/venvs/sglang/bin/python -c "import sglang, torch; print(sglang.__version__, torch.__version__)"; emx engine list | grep sglang' ;;
+  sglang) run '~/.local/share/emx/venvs/sglang/bin/python -c "import sglang, torch; print(sglang.__version__, torch.__version__)"; emx engine list | grep sglang; cd /usr/local/cuda && ls include/curand.h lib64/libcudart.so bin/nvcc' ;;
   strata) run '/opt/strata/terminal/bin/strata --help 2>&1 | head -2; test -x /opt/lmx/start.sh' ;;
   unsloth) run 'set -e; jupyter lab --version; python -c "import importlib.metadata as m; print(m.version(\"unsloth\"), m.version(\"torch\"))"' ;;
 esac

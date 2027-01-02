@@ -7,7 +7,7 @@ RUN sh /tmp/tools.sh && rm /tmp/tools.sh \
   && apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 python3-dev python3-venv python3-pip libnuma1 libgl1 libglib2.0-0 \
   && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /root/.local/share/emx/venvs/sglang \
-  && /root/.local/share/emx/venvs/sglang/bin/pip install -q "sglang[all]==1.0.1"
+  && /root/.local/share/emx/venvs/sglang/bin/pip install -q "sglang[all]==1.0.1" "cuda-toolkit[nvcc,curand]"
 # SGLang compiles kernels when it starts. Its CUDA toolkit comes from pip, without the names compilers look for.
 RUN venv=/root/.local/share/emx/venvs/sglang && cuda=$(ls -d $venv/lib/python3*/site-packages/nvidia/cu13) \
   && ln -s "$cuda" /usr/local/cuda && ln -s lib "$cuda/lib64" && ln -s libcudart.so.13 "$cuda/lib/libcudart.so" \
