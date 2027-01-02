@@ -1,4 +1,4 @@
-name: macOS Apple Silicon E2E
+name: macOS E2E (Intel & Apple Silicon)
 
 on:
   workflow_dispatch:
@@ -10,14 +10,18 @@ on:
       - "tools/**"
       - ".github/workflows/macos-ci.yml"
 
+concurrency:
+  group: macos-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  apple-silicon:
-    name: Apple Silicon (${{ matrix.runner }})
+  macos:
+    name: macOS (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-14]
+        runner: [macos-15-intel, macos-26]
 
     steps:
       - name: Checkout
@@ -28,20 +32,20 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run full Go race test suite natively on Apple Silicon (darwin/arm64)
+      - name: Run full Go race test suite natively on macOS
         run: go test -race ./cmd/lmx ./internal/computetunnel
 
-      - name: Build native darwin/arm64 lmx & AppleClang C++ HellaSwag scorer
+      - name: Build native darwin lmx & AppleClang C++ HellaSwag scorer
         run: |
           CGO_ENABLED=0 go build -ldflags="-X main.version=v0.1.99-mac-ci" -o ./lmx ./cmd/lmx
           cmake -S tools -B tools/build -DCMAKE_BUILD_TYPE=Release
           cmake --build tools/build --config Release -j 2
           test -x ./tools/build/lmx-llama-score-hellaswag
 
-      - name: End-to-End Apple Silicon Mac Feature Verification
+      - name: End-to-End macOS Feature Verification
         run: |
           python3 - <<'PY'
-          import json, os, subprocess, tempfile
+          import json, os, platform, subprocess, tempfile
 
           def run_lmx(*args):
               res = subprocess.run(["./lmx", *args], text=True, capture_output=True, timeout=60)
@@ -49,28 +53,48 @@ jobs:
                   raise RuntimeError(f"lmx {' '.join(args)} failed ({res.returncode}):\nSTDERR: {res.stderr}\nSTDOUT: {res.stdout}")
               return res.stdout
 
-          print("1. Verify darwin/arm64 binary & auto-update asset resolution")
+          arch = platform.machine().lower()  # arm64 vs x86_64
+          is_arm64 = arch in ("arm64", "aarch64")
+          expected_plat = "darwin/arm64" if is_arm64 else "darwin/amd64"
+          print(f"1. Verify native macOS binary ({expected_plat})")
           ver = json.loads(run_lmx("version", "--json"))
           print("   version:", ver)
-          assert ver["platform"] == "darwin/arm64", ver
-          upd = json.loads(run_lmx("update", "--dry-run", "--json"))
-          print("   update plan:", upd)
-          assert "lmx-darwin-arm64.tar.gz" in str(upd), upd
+          assert ver["platform"] == expected_plat, ver
 
-          print("2. Verify Apple Silicon UNIFIED hardware detection (system_profiler + sysctl)")
+          if is_arm64:
+              upd = json.loads(run_lmx("update", "--dry-run", "--json"))
+              print("   update plan:", upd)
+              assert "lmx-darwin-arm64.tar.gz" in str(upd), upd
+
+          print("2. Verify macOS hardware detection (system_profiler + sysctl)")
           tmp = tempfile.mkdtemp(prefix="lmx-mac-ci-")
           hw_path = os.path.join(tmp, "hardware.json")
           run_lmx("hardware", "--out", hw_path, "--json")
           hw = json.load(open(hw_path))
-          print("   detected Apple Silicon hardware:", json.dumps(hw, indent=2))
-          assert hw["hwClass"] == "UNIFIED", hw
-          assert hw["chipVendor"] == "Apple", hw
-          assert hw["chipFamily"].startswith("M"), hw
-          assert "(Virtual)" not in hw["chipVariant"], f"chipVariant leaked (Virtual): {hw}"
-          assert hw["unifiedMemoryGb"] > 0 and hw["ramGb"] > 0, hw
+          print("   detected macOS hardware:", json.dumps(hw, indent=2))
+          assert hw["ramGb"] > 0, hw
           assert hw["os"] == "darwin", hw
+          if is_arm64:
+              assert hw["hwClass"] == "UNIFIED", hw
+              assert hw["chipVendor"] == "Apple", hw
+              assert hw["chipFamily"].startswith("M"), hw
+              assert "(Virtual)" not in hw["chipVariant"], f"chipVariant leaked (Virtual): {hw}"
+              assert hw["unifiedMemoryGb"] > 0, hw
+          else:
+              assert hw["hwClass"] == "CPU_ONLY", hw
+              assert len(hw.get("cpu", "")) > 0, hw
 
-          print("3. Verify MLX & Metal llama.cpp speed-test validation and local MLX plan on Apple Silicon")
+          print("3. Verify MLX & llama.cpp speed-test validation on macOS")
+          apple_hw_fixture = hw if is_arm64 else {
+              "hwClass": "UNIFIED",
+              "chipVendor": "Apple",
+              "chipFamily": "M4",
+              "chipVariant": "Pro",
+              "unifiedMemoryGb": 48,
+              "ramGb": 48,
+              "cpu": "Apple M4 Pro",
+              "os": "darwin",
+          }
           for engine, quant in [("mlx", "4bit"), ("llama.cpp", "Q4_K_M")]:
               run_file = os.path.join(tmp, f"{engine}-run.json")
               json.dump({
@@ -81,7 +105,7 @@ jobs:
                   "tokSPrefill": 420.0,
                   "ttftMs": 42.5,
                   "peakVramGb": 5.4,
-                  "hardware": hw,
+                  "hardware": apple_hw_fixture,
               }, open(run_file, "w"))
               val = json.loads(run_lmx("speed-test", "validate-local", run_file, "--json"))
               print(f"   validate-local ({engine}):", val)
@@ -130,12 +154,16 @@ jobs:
           subprocess.run(["/usr/bin/plutil", "-lint", plist_file], check=True)
           print("   plutil -lint PASSED on generated macOS LaunchAgent plist!")
 
-          print("6. Verify Compute Metal hardware probe, APFS disk speed probe, and live HTTPS marketplace queries")
+          print("6. Verify Compute macOS hardware probe, APFS disk speed probe, and live HTTPS marketplace queries")
           v_res = subprocess.run(["./lmx", "compute", "verify", "--json"], text=True, capture_output=True, timeout=60)
           ver_comp = json.loads(v_res.stdout)
           print("   compute verify specs:", ver_comp["specs"])
-          assert ver_comp["specs"]["acceleratorType"] == "metal", ver_comp
-          assert ver_comp["checks"]["hardwareReport"]["hwClass"] == "UNIFIED", ver_comp
+          if is_arm64:
+              assert ver_comp["specs"]["acceleratorType"] == "metal", ver_comp
+              assert ver_comp["checks"]["hardwareReport"]["hwClass"] == "UNIFIED", ver_comp
+          else:
+              assert ver_comp["specs"]["acceleratorType"] == "cpu", ver_comp
+              assert ver_comp["specs"]["ramGb"] > 0, ver_comp
 
           ls_out = json.loads(run_lmx("compute", "ls", "--json"))
           assert "machines" in ls_out and "templates" in ls_out, ls_out
@@ -144,5 +172,5 @@ jobs:
           cmds = json.loads(run_lmx("commands", "--json"))
           assert cmds["schemaVersion"] == 1
 
-          print("\nALL APPLE SILICON MACOS E2E FEATURE CHECKS PASSED!")
+          print(f"\nALL MACOS ({expected_plat}) E2E FEATURE CHECKS PASSED!")
           PY
