@@ -191,10 +191,10 @@ terminal. Add more models later with `emx key set lmx-rentals --models a,b`.
 
 On <https://www.localmaxxing.com>:
 
-1. **Rentals → List your endpoint**: title, description, hardware, the model
+1. **Endpoints → List your endpoint**: title, description, hardware, the model
    label, max concurrency, public or private. Save it as a draft and note its
    **listing id** (in its URL, `cm…`).
-2. **Dashboard → API Keys → New Key**, tick **Rental host key**, and save it
+2. **Dashboard → API Keys → New Key**, tick **Endpoint host key**, and save it
    to a file on the host machine:
 
    ```sh
@@ -208,6 +208,12 @@ Hardware is picked from the site's catalog, and a listing cannot be created or
 activated without it: renters see the exact card or chip and its memory. Names
 for the API are in `https://www.localmaxxing.com/api/agent-context` under
 `hardwareOptions`; `hardwareLabel` is an optional note next to it.
+
+`lmx rent host` compares it with the hardware it detects on the machine it runs
+on, at the start and every 6 hours, and renters see the result. A listing that
+still names no hardware gets the detected one. If they differ, the log shows
+`rent_host_hardware_mismatch`, and the listing cannot be activated until they
+agree. One machine of a cluster counts as part of the listed hardware.
 
 Agents with a **full** API key can create the listing through the API
 instead (`tags` is a JSON array encoded as a string):

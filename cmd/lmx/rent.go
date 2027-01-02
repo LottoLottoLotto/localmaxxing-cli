@@ -499,6 +499,20 @@ func handleRentHost(args cliArgs) error {
 			}
 		}
 	}()
+	if rentTargetIsLocal(cfg.Target) {
+		go func() {
+			for {
+				rentReportHardware(ctx, cfg, detectHardware(args))
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(rentHardwareEvery):
+				}
+			}
+		}()
+	} else {
+		cfg.Status("rent_host_hardware_unchecked", map[string]any{"note": "--target is on another machine, so the listing's hardware cannot be checked from here."})
+	}
 	return runRentHost(ctx, cfg)
 }
 

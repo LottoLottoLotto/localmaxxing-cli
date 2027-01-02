@@ -66,19 +66,23 @@ func hostRAMGb() int {
 }
 
 // tenstorrentBoards maps board types (tt-smi board_type, sysfs tt_card_type) to LocalMaxxing names and memory.
+// A p300 card has two chips, and the driver and tt-smi list each of them.
 var tenstorrentBoards = map[string]struct {
-	name string
-	gb   float64
+	name  string
+	gb    float64
+	chips int
 }{
-	"p150": {"Tenstorrent P150", 32}, "p150a": {"Tenstorrent P150", 32}, "p150b": {"Tenstorrent P150", 32}, "p150c": {"Tenstorrent P150", 32},
-	"p100": {"Tenstorrent P100", 28}, "p100a": {"Tenstorrent P100", 28}, "p300": {"Tenstorrent P300", 64},
-	"n150": {"Tenstorrent N150", 12}, "n300": {"Tenstorrent N300", 24},
+	"p150": {"Tenstorrent P150", 32, 1}, "p150a": {"Tenstorrent P150", 32, 1}, "p150b": {"Tenstorrent P150", 32, 1}, "p150c": {"Tenstorrent P150", 32, 1},
+	"p100": {"Tenstorrent P100", 28, 1}, "p100a": {"Tenstorrent P100", 28, 1},
+	"p300": {"Tenstorrent P300", 64, 2}, "p300a": {"Tenstorrent P300", 64, 2}, "p300c": {"Tenstorrent P300", 64, 2},
+	"n150": {"Tenstorrent N150", 12, 1}, "n300": {"Tenstorrent N300", 24, 1},
 }
 
 // applyTenstorrentBoards describes the cards of the most common board type; false when none is known.
 func applyTenstorrentBoards(base map[string]any, boardTypes []string) bool {
 	counts := map[string]int{}
 	gb := map[string]float64{}
+	chips := map[string]int{}
 	for _, t := range boardTypes {
 		b, ok := tenstorrentBoards[strings.ToLower(strings.TrimSpace(t))]
 		if !ok {
@@ -86,6 +90,10 @@ func applyTenstorrentBoards(base map[string]any, boardTypes []string) bool {
 		}
 		counts[b.name]++
 		gb[b.name] = b.gb
+		chips[b.name] = b.chips
+	}
+	for name, n := range counts {
+		counts[name] = (n + chips[name] - 1) / chips[name]
 	}
 	best := ""
 	for name, n := range counts {
