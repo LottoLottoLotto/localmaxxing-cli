@@ -239,6 +239,21 @@ func TestDeltaVolumeChunkDedupCacheAndExport(t *testing.T) {
 }
 
 func TestDiscoverHostHFCacheAndBootSnippet(t *testing.T) {
+	spec := parseVolumeRestoreSpec(map[string]any{
+		"volumeId":  "vol_123",
+		"sizeBytes": float64(1024),
+		"delta": map[string]any{
+			"manifest": map[string]any{
+				"version": float64(1),
+				"entries": []any{map[string]any{"path": "a.txt", "type": "file", "mode": float64(0o644), "size": float64(4)}},
+				"blobs":   map[string]any{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": float64(24)},
+			},
+			"downloadUrls": map[string]any{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "https://example.test/b"},
+		},
+	})
+	if spec == nil || spec.DeltaRestore == nil || len(spec.DeltaRestore.DownloadURLs) != 1 {
+		t.Fatalf("expected parseVolumeRestoreSpec to parse server 'delta' field, got %+v", spec)
+	}
 	hub := t.TempDir()
 	// Valid cached repo
 	validRepo := filepath.Join(hub, "models--Qwen--Qwen2.5-7B-Instruct")

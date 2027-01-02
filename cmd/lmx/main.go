@@ -12962,7 +12962,7 @@ var usageExamples = []string{
 	`lmx compute volume create my-work --quota-gb 50`,
 	`lmx compute volume push <volumeId> ./workspace`,
 	`lmx compute volume download <volumeId> --out workspace.tar.gz`,
-	`lmx compute host --price-per-hour 0.35`,
+	`lmx compute host --price 0.35`,
 	`lmx mail token`,
 	`lmx mail token --json`,
 	`lmx mail account`,

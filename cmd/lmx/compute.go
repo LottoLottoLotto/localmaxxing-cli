@@ -1112,7 +1112,7 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 	}
 
 	detectCUDA := func() bool {
-		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits").Output()
+		out, err := exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version,pcie.link.gen.max,pcie.link.width.current", "--format=csv,noheader,nounits").Output()
 		if err != nil {
 			out, err = exec.Command("nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
 			if err != nil {
@@ -1946,7 +1946,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	var hostFlags []string
-	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images"} {
+	for _, kv := range []string{"machine-id", "accelerator", "title", "price", "price-per-hour", "blocks", "relay", "relay-url", "direct-host", "region", "ssh-port", "gpus", "cpu-cores", "ram-gb", "disk-gb", "runtime", "max-temp", "prepull-images"} {
 		if v := opt(args, kv); v != "" {
 			hostFlags = append(hostFlags, "--"+kv, v)
 		}
@@ -3061,14 +3061,17 @@ func handleComputeHost(args cliArgs) error {
 	}
 	title := firstNonEmpty(opt(args, "title"), fmt.Sprintf("%dx %s (%d GB)", specs.GPUCount, specs.GPUModel, specs.VRAMGb))
 	price := 0.25
-	if p := opt(args, "price"); p != "" {
+	if p := firstNonEmpty(opt(args, "price"), opt(args, "price-per-hour")); p != "" {
 		if v, err := strconv.ParseFloat(p, 64); err == nil && v >= 0 {
 			price = v
 		}
 	}
 	gpus := firstNonEmpty(opt(args, "gpus"), "all")
 	directHost := opt(args, "direct-host")
-	relayURL := firstNonEmpty(opt(args, "relay"), opt(args, "relay-url"))
+	relayURL := firstNonEmpty(opt(args, "relay"), opt(args, "relay-url"), os.Getenv("LMX_COMPUTE_RELAY_URL"))
+	if relayURL == "" && directHost == "" && strings.Contains(strings.ToLower(apiURL(args)), "localmaxxing.com") {
+		relayURL = "https://relay.lmxcompute.com"
+	}
 	region := opt(args, "region")
 	sshPort := 22022
 	if specs.AcceleratorType == "tenstorrent" {

@@ -40,13 +40,17 @@ func parseVolumeRestoreSpec(raw any) *computeVolumeRestoreSpec {
 	if f, ok := obj["sizeBytes"].(float64); ok && f > 0 {
 		sz = int64(f)
 	}
+	deltaRaw := obj["delta"]
+	if deltaRaw == nil {
+		deltaRaw = obj["deltaRestore"]
+	}
 	return &computeVolumeRestoreSpec{
 		VolumeID:     vid,
 		DownloadURL:  computeStringField(obj, "downloadUrl"),
 		SHA256:       strings.ToLower(strings.TrimSpace(computeStringField(obj, "sha256"))),
 		SizeBytes:    sz,
 		Error:        computeStringField(obj, "error"),
-		DeltaRestore: parseDeltaRestoreSpec(obj["deltaRestore"]),
+		DeltaRestore: parseDeltaRestoreSpec(deltaRaw),
 	}
 }
 
@@ -215,7 +219,7 @@ func handleComputeVolumeDownload(args cliArgs) error {
 		Delta       any    `json:"delta"`
 	}
 	_ = json.Unmarshal(raw, &meta)
-	outPath := firstNonEmpty(positional(args, 4), opt(args, "path"), meta.Filename, volID+".tar.gz")
+	outPath := firstNonEmpty(positional(args, 4), opt(args, "path"), opt(args, "out"), meta.Filename, volID+".tar.gz")
 
 	if deltaSpec := parseDeltaRestoreSpec(meta.Delta); deltaSpec != nil {
 		progress := newTransferProgress("restore")
