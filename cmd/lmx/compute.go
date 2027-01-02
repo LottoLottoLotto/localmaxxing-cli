@@ -2881,6 +2881,7 @@ func scrubTenstorrentDeviceMemory(parentCtx context.Context, gpuIndices []int) {
 		"--network", "none",
 		"--ipc", "private",
 		"--cap-drop", "ALL",
+		"--cap-add", "DAC_OVERRIDE",
 		"--cap-add", "IPC_LOCK",
 		"--cap-add", "SYS_NICE",
 		"--ulimit", "memlock=-1:-1",
@@ -2906,32 +2907,41 @@ func scrubTenstorrentDeviceMemory(parentCtx context.Context, gpuIndices []int) {
 		}
 	}
 
-	pyScrub := "import os, ttnn\n" +
-		"n = len([x for x in os.listdir('/dev/tenstorrent') if x.isdigit()]) if os.path.isdir('/dev/tenstorrent') else 0\n" +
-		"for idx in range(n):\n" +
-		"    dev = ttnn.open_device(device_id=idx)\n" +
-		"    chunks = []\n" +
-		"    try:\n" +
-		"        for _ in range(128):\n" +
-		"            chunks.append(ttnn.zeros((16384, 16384), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG))\n" +
-		"    except Exception:\n" +
-		"        pass\n" +
-		"    try:\n" +
-		"        l1 = ttnn.zeros((1024, 1024), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)\n" +
-		"        ttnn.synchronize_device(dev)\n" +
-		"        ttnn.deallocate(l1)\n" +
-		"    except Exception:\n" +
-		"        ttnn.synchronize_device(dev)\n" +
-		"    for c in chunks:\n" +
-		"        ttnn.deallocate(c)\n" +
-		"    ttnn.close_device(dev)\n"
+	pyScrub := "import os, shutil, ttnn\n" +
+		"try:\n" +
+		"    n = len([x for x in os.listdir('/dev/tenstorrent') if x.isdigit()]) if os.path.isdir('/dev/tenstorrent') else 0\n" +
+		"    for idx in range(n):\n" +
+		"        dev = ttnn.open_device(device_id=idx)\n" +
+		"        chunks = []\n" +
+		"        try:\n" +
+		"            for _ in range(128):\n" +
+		"                chunks.append(ttnn.zeros((16384, 16384), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG))\n" +
+		"        except Exception:\n" +
+		"            pass\n" +
+		"        try:\n" +
+		"            l1 = ttnn.zeros((1024, 1024), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)\n" +
+		"            ttnn.synchronize_device(dev)\n" +
+		"            ttnn.deallocate(l1)\n" +
+		"        except Exception:\n" +
+		"            ttnn.synchronize_device(dev)\n" +
+		"        for c in chunks:\n" +
+		"            ttnn.deallocate(c)\n" +
+		"        ttnn.close_device(dev)\n" +
+		"finally:\n" +
+		"    for hp in ('/dev/hugepages', '/dev/hugepages-1G'):\n" +
+		"        if os.path.isdir(hp):\n" +
+		"            for e in os.listdir(hp):\n" +
+		"                p = os.path.join(hp, e)\n" +
+		"                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.unlink(p)\n"
 	args = append(args, "--entrypoint", "/opt/venv/bin/python3", scrubImage, "-c", pyScrub)
 
 	ctx, cancel := context.WithTimeout(parentCtx, 35*time.Second)
 	defer cancel()
 	t0 := time.Now()
-	if err := exec.CommandContext(ctx, "docker", args...).Run(); err == nil {
+	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err == nil {
 		fmt.Printf("[security] scrubbed Tenstorrent DRAM + L1 SRAM on %v in %.2fs\n", devs, time.Since(t0).Seconds())
+	} else {
+		fmt.Fprintf(os.Stderr, "[security] warning: Tenstorrent DRAM scrub exited with %v (%s)\n", err, lastBytes(strings.TrimSpace(string(out)), 240))
 	}
 }
 
