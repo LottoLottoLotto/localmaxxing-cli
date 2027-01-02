@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -597,6 +599,25 @@ Gathering Information ━━━ 100%
 	}
 	if err := handleAuthKeys("subkey", "worker-1", parseArgs([]string{"auth", "keys", "subkey", "worker-1", "--limit", "0.25", "--ttl", "2", "--api-url", guardSrv.URL, "--api-key", "bhk_test"})); err != nil {
 		t.Fatalf("lmx auth keys subkey failed: %v", err)
+	}
+
+	// Verify extractTarGzToDir round-trip used by `lmx compute volume migrate`
+	srcArchiveDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(srcArchiveDir, "checkpoints"), 0o755)
+	_ = os.WriteFile(filepath.Join(srcArchiveDir, "checkpoints", "weights.bin"), []byte("offsite-weights-data"), 0o644)
+	var tarGzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tarGzBuf)
+	if err := writeDirArchive(gzw, srcArchiveDir); err != nil {
+		t.Fatalf("writeDirArchive: %v", err)
+	}
+	_ = gzw.Close()
+	dstExtractDir := t.TempDir()
+	if err := extractTarGzToDir(bytes.NewReader(tarGzBuf.Bytes()), dstExtractDir); err != nil {
+		t.Fatalf("extractTarGzToDir: %v", err)
+	}
+	restoredBytes, rErr := os.ReadFile(filepath.Join(dstExtractDir, "checkpoints", "weights.bin"))
+	if rErr != nil || string(restoredBytes) != "offsite-weights-data" {
+		t.Fatalf("unexpected restored archive contents: %q (%v)", string(restoredBytes), rErr)
 	}
 }
 

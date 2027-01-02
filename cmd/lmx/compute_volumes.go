@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,11 +74,13 @@ func handleComputeVolume(args cliArgs) error {
 		return handleComputeVolumeResize(args)
 	case "rm", "delete", "remove":
 		return handleComputeVolumeDelete(args)
+	case "migrate", "clone", "copy":
+		return handleComputeVolumeMigrate(args)
 	}
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute volume subcommand: " + sub,
-		[]string{"Use: lmx compute volume ls | create | download | push | sync | resize | rm"},
+		[]string{"Use: lmx compute volume ls | create | download | push | migrate | sync | resize | rm"},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -234,8 +237,10 @@ func handleComputeVolumeDownload(args cliArgs) error {
 			printJSON(args, map[string]any{"volumeId": volID, "path": outPath, "sizeBytes": written, "sha256": meta.SHA256})
 			return nil
 		}
-		fmt.Printf("Downloaded portable volume %s -> %s (%.2f MiB)\n", volID, outPath, float64(written)/(1024*1024))
-		fmt.Printf("Extract anywhere: mkdir -p workspace && tar -xzf %s -C workspace\n", outPath)
+		if !hasFlag(args, "quiet") {
+			fmt.Printf("Downloaded portable volume %s -> %s (%.2f MiB)\n", volID, outPath, float64(written)/(1024*1024))
+			fmt.Printf("Extract anywhere: mkdir -p workspace && tar -xzf %s -C workspace\n", outPath)
+		}
 		return nil
 	}
 
@@ -274,8 +279,10 @@ func handleComputeVolumeDownload(args cliArgs) error {
 		})
 		return nil
 	}
-	fmt.Printf("Downloaded portable volume %s -> %s (%.2f MiB, sha256=%s...)\n", volID, outPath, float64(written)/(1024*1024), gotSha[:12])
-	fmt.Printf("Extract anywhere: mkdir -p workspace && tar -xzf %s -C workspace\n", outPath)
+	if !hasFlag(args, "quiet") {
+		fmt.Printf("Downloaded portable volume %s -> %s (%.2f MiB, sha256=%s...)\n", volID, outPath, float64(written)/(1024*1024), gotSha[:12])
+		fmt.Printf("Extract anywhere: mkdir -p workspace && tar -xzf %s -C workspace\n", outPath)
+	}
 	return nil
 }
 
@@ -398,8 +405,10 @@ func handleComputeVolumePush(args cliArgs) error {
 				})
 				return nil
 			}
-			fmt.Printf("Uploaded %s -> portable volume %s (%.2f MiB stored; %d new chunk(s) = %.2f MiB sent, %d reused)\n",
-				srcPath, volID, float64(deltaSaved.SizeBytes)/(1024*1024), deltaSaved.UploadedBlobs, float64(deltaSaved.UploadedBytes)/(1024*1024), deltaSaved.ReusedBlobs)
+			if !hasFlag(args, "quiet") {
+				fmt.Printf("Uploaded %s -> portable volume %s (%.2f MiB stored; %d new chunk(s) = %.2f MiB sent, %d reused)\n",
+					srcPath, volID, float64(deltaSaved.SizeBytes)/(1024*1024), deltaSaved.UploadedBlobs, float64(deltaSaved.UploadedBytes)/(1024*1024), deltaSaved.ReusedBlobs)
+			}
 			return nil
 		}
 		if !errors.Is(deltaErr, errDeltaUnsupported) {
@@ -438,7 +447,9 @@ func handleComputeVolumePush(args cliArgs) error {
 		printJSON(args, map[string]any{"volumeId": volID, "sizeBytes": stored.SizeBytes, "sha256": stored.SHA256})
 		return nil
 	}
-	fmt.Printf("Uploaded %s -> portable volume %s (%.2f MiB, sha256=%s...)\n", srcPath, volID, float64(stored.SizeBytes)/(1024*1024), stored.SHA256[:12])
+	if !hasFlag(args, "quiet") {
+		fmt.Printf("Uploaded %s -> portable volume %s (%.2f MiB, sha256=%s...)\n", srcPath, volID, float64(stored.SizeBytes)/(1024*1024), stored.SHA256[:12])
+	}
 	return nil
 }
 
@@ -562,4 +573,155 @@ func handleComputeVolumeDelete(args cliArgs) error {
 	}
 	fmt.Printf("Deleted portable volume %s.\n", volID)
 	return nil
+}
+
+// handleComputeVolumeMigrate streams a volume from one storage backend to another (e.g. MANAGED Hetzner S3 ->
+// off-site BYO_S3 bucket, or off-site BYO_S3 -> MANAGED) with SHA-256 verification and optional --delete-source.
+func handleComputeVolumeMigrate(args cliArgs) error {
+	key := apiKey(args)
+	if key == "" {
+		return missingAPIKey("lmx compute volume migrate needs your LocalMaxxing API key.")
+	}
+	srcID := positional(args, 3)
+	dstID := positional(args, 4)
+	if srcID == "" || dstID == "" || srcID == dstID {
+		return cliError{"missing_argument", "Usage: lmx compute volume migrate <srcVolumeId> <dstVolumeId> [--delete-source]", nil, nil}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "lmx-vol-migrate-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tarPath := filepath.Join(tmpDir, "migrated.tar.gz")
+	extractDir := filepath.Join(tmpDir, "extracted")
+	if err := os.MkdirAll(extractDir, 0o700); err != nil {
+		return err
+	}
+
+	dlArgs := cliArgs{
+		positional:   []string{"compute", "volume", "download", srcID, tarPath},
+		opts:         map[string]string{"api-url": apiURL(args), "api-key": key},
+		flags:        map[string]bool{"quiet": true, "json": hasFlag(args, "json")},
+		provided:     map[string]bool{},
+		repeated:     map[string][]string{},
+		jsonPrinted:  new(bool),
+		jsonFallback: new(any),
+	}
+	if hasFlag(args, "json") {
+		// Suppress intermediate JSON prints during composite migrate.
+		dlArgs.flags["json"] = false
+	}
+	if err := handleComputeVolumeDownload(dlArgs); err != nil {
+		return fmt.Errorf("download source volume %s: %w", srcID, err)
+	}
+
+	// Unpack into clean staging directory so destination receives deduplicated 16 MiB delta chunks (or .tar.gz fallback).
+	tf, err := os.Open(tarPath)
+	if err != nil {
+		return err
+	}
+	uzErr := extractTarGzToDir(tf, extractDir)
+	_ = tf.Close()
+
+	pushTarget := extractDir
+	if uzErr != nil {
+		// Fallback to raw .tar.gz push if archive had unusual tar headers.
+		pushTarget = tarPath
+	}
+
+	pushArgs := cliArgs{
+		positional:   []string{"compute", "volume", "push", dstID, pushTarget},
+		opts:         map[string]string{"api-url": apiURL(args), "api-key": key},
+		flags:        map[string]bool{"quiet": true},
+		provided:     map[string]bool{},
+		repeated:     map[string][]string{},
+		jsonPrinted:  new(bool),
+		jsonFallback: new(any),
+	}
+	if err := handleComputeVolumePush(pushArgs); err != nil {
+		return fmt.Errorf("upload destination volume %s: %w", dstID, err)
+	}
+
+	deletedSource := false
+	if hasFlag(args, "delete-source") {
+		if _, dErr := fetchJSON("DELETE", apiURL(args)+"/api/compute/volumes/"+url.PathEscape(srcID), key, nil); dErr != nil {
+			return fmt.Errorf("migrated to %s, but deleting source volume %s failed: %w", dstID, srcID, dErr)
+		}
+		deletedSource = true
+	}
+
+	if hasFlag(args, "json") {
+		printJSON(args, map[string]any{
+			"ok":            true,
+			"srcVolumeId":   srcID,
+			"dstVolumeId":   dstID,
+			"deletedSource": deletedSource,
+		})
+		return nil
+	}
+	fmt.Printf("Migrated portable volume %s -> %s (deletedSource=%v)\n", srcID, dstID, deletedSource)
+	return nil
+}
+
+func extractTarGzToDir(r io.Reader, destDir string) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if cleanRel == "." || cleanRel == "" {
+			continue
+		}
+		target := filepath.Join(absDest, cleanRel)
+		if target != absDest && !strings.HasPrefix(target, absDest+string(os.PathSeparator)) {
+			return fmt.Errorf("unsafe tar entry path %q", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			mode := fs.FileMode(hdr.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			_, cErr := io.Copy(out, tr)
+			_ = out.Close()
+			if cErr != nil {
+				return cErr
+			}
+		case tar.TypeSymlink:
+			linkClean := filepath.Clean(filepath.FromSlash(hdr.Linkname))
+			if filepath.IsAbs(linkClean) || strings.HasPrefix(linkClean, "..") {
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			_ = os.Remove(target)
+			_ = os.Symlink(hdr.Linkname, target)
+		}
+	}
 }

@@ -401,7 +401,7 @@ func isBooleanOption(key string) bool {
 		"skip-oracle", "remote", "skip-oversize", "run-burst", "skip-prefill", "standalone-prefill", "mine", "upload", "no-dht", "no-detect-params",
 		"online", "new", "prepull", "templates-only", "allow-unhardened-lan", "whole-machine", "accept-export-terms", "wait",
 		"drain", "undrain", "allow-partial-gpu", "exit-when-drained", "no-start", "volume-ro", "no-s3-path-style",
-		"install", "remove", "http", "clear-daily", "clear-monthly", "enable", "disable", "save-card", "allow-uncapped-disk", "subkey":
+		"install", "remove", "http", "clear-daily", "clear-monthly", "enable", "disable", "save-card", "allow-uncapped-disk", "subkey", "delete-source":
 		return true
 	default:
 		return false
