@@ -448,10 +448,14 @@ func TestExt4LoopbackWorkspaceQuotaEnforcesENOSPC(t *testing.T) {
 	defer func() { computeDiskImageRoot = origDiskRoot }()
 
 	sid := fmt.Sprintf("quota-ut-%d", os.Getpid())
+	sid2 := fmt.Sprintf("quota-ut2-%d", os.Getpid())
+	sid3 := fmt.Sprintf("quota-ut3-%d", os.Getpid())
 	defer removeWorkspaceVolume(sid)
+	defer removeWorkspaceVolume(sid2)
+	defer removeWorkspaceVolume(sid3)
 
 	if err := createWorkspaceVolume(sid, helperImg, 1); err != nil {
-		t.Fatalf("createWorkspaceVolume: %v", err)
+		t.Fatalf("createWorkspaceVolume(1): %v", err)
 	}
 	loopMetaPath := filepath.Join(computeDiskImageRoot, sid+".loop")
 	loopMetaRaw, err := os.ReadFile(loopMetaPath)
@@ -462,6 +466,24 @@ func TestExt4LoopbackWorkspaceQuotaEnforcesENOSPC(t *testing.T) {
 	if !strings.HasPrefix(loopDev, "/dev/loop") {
 		t.Fatalf("expected /dev/loopN in %s, got %q", loopMetaPath, loopDev)
 	}
+
+	// Verify 2nd and 3rd simultaneous loopback volumes also dynamically allocate fresh /dev/loopN nodes
+	// (regression test for missing -v /dev:/dev when LOOP_CTL_GET_FREE creates a new /dev/loopN on host devtmpfs).
+	for _, extraSID := range []string{sid2, sid3} {
+		if err := createWorkspaceVolume(extraSID, helperImg, 1); err != nil {
+			t.Fatalf("createWorkspaceVolume(%s): %v", extraSID, err)
+		}
+		raw, rErr := os.ReadFile(filepath.Join(computeDiskImageRoot, extraSID+".loop"))
+		if rErr != nil {
+			t.Fatalf("expected loopback .loop metadata for concurrent volume %s (fell back unexpectedly!): %v", extraSID, rErr)
+		}
+		dev := strings.Split(strings.TrimSpace(string(raw)), "\n")[0]
+		if !strings.HasPrefix(dev, "/dev/loop") || dev == loopDev {
+			t.Fatalf("expected distinct /dev/loopN for %s, got %q (first=%q)", extraSID, dev, loopDev)
+		}
+	}
+	removeWorkspaceVolume(sid2)
+	removeWorkspaceVolume(sid3)
 
 	// Verify writing >1 GiB into /workspace fails immediately in-kernel with ENOSPC ("No space left on device").
 	volName := "lmx-ws-" + sid

@@ -210,6 +210,24 @@ Gathering Information ━━━ 100%
 		t.Fatalf("unexpected board mapping: %q %d", modelName, perGb)
 	}
 
+	// 8b. Dual-ASIC P300 cards (QuietBox 2: 4 ASICs across 2 physical PCBs sharing tt_serial)
+	// group into 2 physical 64 GB P300 cards (chips [0,1] on Card 0 and chips [2,3] on Card 1).
+	p300Cards := groupTenstorrentAsicsIntoCards([]tenstorrentAsicInfo{
+		{ChipIndex: 0, DevNode: "/dev/tenstorrent/0", BoardType: "p300c", Serial: "000004613193501B", PCIeGen: 4, PCIeWidth: 4, TempC: 41.4, HasTemp: true, Watts: 26, HasWatts: true},
+		{ChipIndex: 1, DevNode: "/dev/tenstorrent/1", BoardType: "p300c", Serial: "000004613193501B", PCIeGen: 4, PCIeWidth: 4, TempC: 45.0, HasTemp: true, Watts: 27, HasWatts: true},
+		{ChipIndex: 2, DevNode: "/dev/tenstorrent/2", BoardType: "p300c", Serial: "0000046131935007", PCIeGen: 4, PCIeWidth: 4, TempC: 42.2, HasTemp: true, Watts: 27, HasWatts: true},
+		{ChipIndex: 3, DevNode: "/dev/tenstorrent/3", BoardType: "p300c", Serial: "0000046131935007", PCIeGen: 4, PCIeWidth: 4, TempC: 44.6, HasTemp: true, Watts: 28, HasWatts: true},
+	})
+	if len(p300Cards) != 2 {
+		t.Fatalf("expected 2 physical P300 cards, got %d: %+v", len(p300Cards), p300Cards)
+	}
+	if p300Cards[0].VRAMGb != 64 || p300Cards[0].PCIeGen != 4 || p300Cards[0].PCIeWidth != 8 || len(p300Cards[0].DevNodes) != 2 || p300Cards[0].Watts != 53 || p300Cards[0].TempC != 45.0 {
+		t.Fatalf("unexpected P300 Card 0: %+v", p300Cards[0])
+	}
+	if p300Cards[1].VRAMGb != 64 || p300Cards[1].DevNodes[0] != "/dev/tenstorrent/2" || p300Cards[1].DevNodes[1] != "/dev/tenstorrent/3" {
+		t.Fatalf("unexpected P300 Card 1: %+v", p300Cards[1])
+	}
+
 	// 9. Hybrid CUDA + Tenstorrent resource partitioning subtracts pinned Hugetlb pages and prevents RAM/CPU/disk overcommit.
 	meminfoSample := "MemTotal:       94137920 kB\nMemFree:        15880600 kB\nHugetlb:         4194304 kB\n"
 	pageableGb := parsePageableRAMGbFromMeminfo(meminfoSample)
@@ -347,6 +365,14 @@ Gathering Information ━━━ 100%
 	dlBytes, err := os.ReadFile(dlOut)
 	if err != nil || len(dlBytes) != len(storedArchive) {
 		t.Fatalf("downloaded file mismatch: err=%v got=%d want=%d", err, len(dlBytes), len(storedArchive))
+	}
+
+	// 13. Pass-through `-h` after `--` (e.g. `lmx compute exec <sid> -- df -h /workspace`) must NOT trigger lmx help.
+	if wantsHelp(parseArgs([]string{"compute", "exec", "sid_1", "--", "df", "-h", "/workspace"})) {
+		t.Fatal("expected `-h` after `--` not to trigger lmx help")
+	}
+	if !wantsHelp(parseArgs([]string{"compute", "exec", "-h"})) {
+		t.Fatal("expected `-h` before `--` to trigger lmx help")
 	}
 }
 

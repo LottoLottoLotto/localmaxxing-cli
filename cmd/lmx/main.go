@@ -65,14 +65,16 @@ var goldFieldNames = map[string]bool{
 }
 
 type cliArgs struct {
-	positional   []string
-	opts         map[string]string
-	flags        map[string]bool
-	provided     map[string]bool
-	setValues    []string
-	repeated     map[string][]string // every value of each option, in order (for repeatable options)
-	jsonPrinted  *bool
-	jsonFallback *any
+	positional             []string
+	hasDashDash            bool
+	preDashPositionalCount int
+	opts                   map[string]string
+	flags                  map[string]bool
+	provided               map[string]bool
+	setValues              []string
+	repeated               map[string][]string // every value of each option, in order (for repeatable options)
+	jsonPrinted            *bool
+	jsonFallback           *any
 }
 
 type cliError struct {
@@ -408,6 +410,8 @@ func parseArgs(argv []string) cliArgs {
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" {
+			args.hasDashDash = true
+			args.preDashPositionalCount = len(args.positional)
 			args.positional = append(args.positional, argv[i+1:]...)
 			break
 		}
@@ -477,7 +481,14 @@ func modelAPIKey(args cliArgs) string {
 }
 
 func wantsHelp(args cliArgs) bool {
-	return hasFlag(args, "help") || sliceContainsString(args.positional, "-h")
+	if hasFlag(args, "help") {
+		return true
+	}
+	pos := args.positional
+	if args.hasDashDash && args.preDashPositionalCount <= len(pos) {
+		pos = pos[:args.preDashPositionalCount]
+	}
+	return sliceContainsString(pos, "-h")
 }
 
 func sliceContainsString(values []string, target string) bool {

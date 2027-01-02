@@ -49,7 +49,8 @@ func detachLoopDevice(loopDev, helperImg string) {
 		}
 	}
 	if img := loopHelperImage(helperImg); img != "" {
-		_ = exec.Command("docker", "run", "--rm", "--privileged", "--network", "none", "--entrypoint", "losetup", img, "-d", loopDev).Run()
+		// Bind-mount host /dev so dynamically allocated /dev/loopN nodes (> initial /dev snapshot) are visible.
+		_ = exec.Command("docker", "run", "--rm", "--privileged", "--network", "none", "-v", "/dev:/dev", "--entrypoint", "losetup", img, "-d", loopDev).Run()
 	}
 }
 
@@ -83,8 +84,12 @@ func createWorkspaceVolume(sessionID, dockerImage string, diskGb int) error {
 						if loopDev == "" {
 							helper := loopHelperImage(dockerImage)
 							if helper != "" {
+								// Bind-mount host /dev (-v /dev:/dev) so when LOOP_CTL_GET_FREE allocates a new
+								// /dev/loopN on host devtmpfs (e.g. /dev/loop16 when snapd holds loop0..14),
+								// losetup inside the container can immediately open /dev/loopN without ENOENT!
 								out, lErr := exec.Command(
 									"docker", "run", "--rm", "--privileged", "--network", "none",
+									"-v", "/dev:/dev",
 									"-v", absRoot+":"+absRoot+":rw",
 									"--entrypoint", "losetup", helper, "-f", "--show", imgPath,
 								).Output()

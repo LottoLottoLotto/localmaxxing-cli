@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1104,6 +1105,217 @@ func tenstorrentBoardModelAndGb(boardType string) (model string, vramGbPerAsic i
 	}
 }
 
+func tenstorrentChipsPerPhysicalCard(boardType string) int {
+	bt := strings.ToLower(strings.TrimSpace(boardType))
+	switch {
+	case strings.HasPrefix(bt, "p300"), strings.HasPrefix(bt, "n300"):
+		return 2
+	default:
+		return 1
+	}
+}
+
+type tenstorrentAsicInfo struct {
+	ChipIndex int
+	DevNode   string
+	BoardType string
+	Serial    string
+	FWVer     string
+	PCIeGen   int
+	PCIeWidth int
+	TempC     float64
+	HasTemp   bool
+	Watts     float64
+	HasWatts  bool
+}
+
+type tenstorrentPhysicalCard struct {
+	CardIndex int
+	Model     string
+	VRAMGb    int
+	Serial    string
+	FWVer     string
+	PCIeGen   int
+	PCIeWidth int
+	DevNodes  []string
+	ChipIDs   []int
+	TempC     float64
+	HasTemp   bool
+	Watts     float64
+	HasWatts  bool
+}
+
+func parseSysfsPCIeSpeedGen(raw string) int {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.HasPrefix(s, "32.0") || strings.HasPrefix(s, "32 "):
+		return 5
+	case strings.HasPrefix(s, "16.0") || strings.HasPrefix(s, "16 "):
+		return 4
+	case strings.HasPrefix(s, "8.0") || strings.HasPrefix(s, "8 "):
+		return 3
+	case strings.HasPrefix(s, "5.0") || strings.HasPrefix(s, "5 "):
+		return 2
+	case strings.HasPrefix(s, "2.5"):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func readTenstorrentAsicsSysfs() []tenstorrentAsicInfo {
+	ttNodes := listTenstorrentDevNodes()
+	if len(ttNodes) == 0 {
+		return nil
+	}
+	readTrim := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
+	out := make([]tenstorrentAsicInfo, 0, len(ttNodes))
+	for _, dev := range ttNodes {
+		idx, err := strconv.Atoi(filepath.Base(dev))
+		if err != nil {
+			continue
+		}
+		sysDir := fmt.Sprintf("/sys/class/tenstorrent/tenstorrent!%d", idx)
+		info := tenstorrentAsicInfo{
+			ChipIndex: idx,
+			DevNode:   dev,
+			BoardType: readTrim(filepath.Join(sysDir, "tt_card_type")),
+			Serial:    readTrim(filepath.Join(sysDir, "tt_serial")),
+			FWVer:     readTrim(filepath.Join(sysDir, "tt_fw_bundle_ver")),
+		}
+		gen := parseSysfsPCIeSpeedGen(readTrim(filepath.Join(sysDir, "device", "max_link_speed")))
+		if gen == 0 {
+			gen = parseSysfsPCIeSpeedGen(readTrim(filepath.Join(sysDir, "device", "current_link_speed")))
+		}
+		info.PCIeGen = gen
+		if w, wErr := strconv.Atoi(readTrim(filepath.Join(sysDir, "device", "current_link_width"))); wErr == nil && w > 0 {
+			info.PCIeWidth = w
+		}
+		hwmons, _ := filepath.Glob(filepath.Join(sysDir, "device", "hwmon", "hwmon*"))
+		for _, hm := range hwmons {
+			if tRaw := readTrim(filepath.Join(hm, "temp1_input")); tRaw != "" {
+				if milliC, tErr := strconv.ParseFloat(tRaw, 64); tErr == nil && milliC > 0 {
+					info.TempC = milliC / 1000.0
+					info.HasTemp = true
+				}
+			}
+			if pRaw := readTrim(filepath.Join(hm, "power1_input")); pRaw != "" {
+				if microW, pErr := strconv.ParseFloat(pRaw, 64); pErr == nil && microW >= 0 {
+					info.Watts = microW / 1_000_000.0
+					info.HasWatts = true
+				}
+			}
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
+// groupTenstorrentAsicsIntoCards groups individual ASIC character devices (/dev/tenstorrent/<N>)
+// into physical PCIe boards (e.g. a QuietBox 2 P300c board carries two 32 GB Blackhole ASICs sharing
+// one PCB serial and 64 GB GDDR6 total). Renting 1 P300 card allocates both ASICs of that physical board.
+func groupTenstorrentAsicsIntoCards(asics []tenstorrentAsicInfo) []tenstorrentPhysicalCard {
+	if len(asics) == 0 {
+		return nil
+	}
+	var cards []tenstorrentPhysicalCard
+	serialIdx := map[string]int{}
+	for _, a := range asics {
+		model, perAsicGb := tenstorrentBoardModelAndGb(a.BoardType)
+		chipsPerCard := tenstorrentChipsPerPhysicalCard(a.BoardType)
+
+		merged := false
+		if a.Serial != "" {
+			if ci, ok := serialIdx[a.Serial]; ok && len(cards[ci].ChipIDs) < max(chipsPerCard, 2) {
+				c := &cards[ci]
+				c.VRAMGb += perAsicGb
+				c.PCIeWidth += a.PCIeWidth
+				if a.PCIeGen > 0 && (c.PCIeGen == 0 || a.PCIeGen < c.PCIeGen) {
+					c.PCIeGen = a.PCIeGen
+				}
+				c.DevNodes = append(c.DevNodes, a.DevNode)
+				c.ChipIDs = append(c.ChipIDs, a.ChipIndex)
+				if a.HasTemp && (!c.HasTemp || a.TempC > c.TempC) {
+					c.TempC, c.HasTemp = a.TempC, true
+				}
+				if a.HasWatts {
+					c.Watts += a.Watts
+					c.HasWatts = true
+				}
+				merged = true
+			}
+		} else if chipsPerCard > 1 && len(cards) > 0 {
+			last := &cards[len(cards)-1]
+			if last.Serial == "" && last.Model == model && len(last.ChipIDs) < chipsPerCard {
+				last.VRAMGb += perAsicGb
+				last.PCIeWidth += a.PCIeWidth
+				last.DevNodes = append(last.DevNodes, a.DevNode)
+				last.ChipIDs = append(last.ChipIDs, a.ChipIndex)
+				if a.HasTemp && (!last.HasTemp || a.TempC > last.TempC) {
+					last.TempC, last.HasTemp = a.TempC, true
+				}
+				if a.HasWatts {
+					last.Watts += a.Watts
+					last.HasWatts = true
+				}
+				merged = true
+			}
+		}
+		if !merged {
+			ci := len(cards)
+			cards = append(cards, tenstorrentPhysicalCard{
+				CardIndex: ci,
+				Model:     model,
+				VRAMGb:    perAsicGb,
+				Serial:    a.Serial,
+				FWVer:     a.FWVer,
+				PCIeGen:   a.PCIeGen,
+				PCIeWidth: a.PCIeWidth,
+				DevNodes:  []string{a.DevNode},
+				ChipIDs:   []int{a.ChipIndex},
+				TempC:     a.TempC,
+				HasTemp:   a.HasTemp,
+				Watts:     a.Watts,
+				HasWatts:  a.HasWatts,
+			})
+			if a.Serial != "" {
+				serialIdx[a.Serial] = ci
+			}
+		}
+	}
+	return cards
+}
+
+func listTenstorrentPhysicalCards() []tenstorrentPhysicalCard {
+	asics := readTenstorrentAsicsSysfs()
+	if len(asics) == 0 {
+		return nil
+	}
+	needFallback := false
+	for _, a := range asics {
+		if a.BoardType == "" {
+			needFallback = true
+			break
+		}
+	}
+	if needFallback && !tenstorrentDevicesInUseOnHost() {
+		if snap := runTTSMISnapshot(); snap != nil {
+			for i := range asics {
+				if i < len(snap.DeviceInfo) && asics[i].BoardType == "" {
+					asics[i].BoardType = snap.DeviceInfo[i].BoardInfo.BoardType
+				}
+			}
+		}
+	}
+	return groupTenstorrentAsicsIntoCards(asics)
+}
+
 func parsePageableRAMGbFromMeminfo(raw string) int {
 	var memTotalKb, hugetlbKb int64
 	for _, line := range strings.Split(raw, "\n") {
@@ -1153,48 +1365,47 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 	if freeDisk > 0 {
 		allocDisk = max(5, freeDisk-5)
 	}
-	ttNodes := listTenstorrentDevNodes()
+	ttCards := listTenstorrentPhysicalCards()
 	cudaCount := countLocalCUDAGPUs()
 	specs := detectedHostSpecs{
 		GPUModel:             "CPU",
 		GPUCount:             1,
 		VRAMGb:               8,
 		AcceleratorType:      "cpu",
-		TotalBoxAccelerators: max(1, cudaCount+len(ttNodes)),
+		TotalBoxAccelerators: max(1, cudaCount+len(ttCards)),
 		CPUCores:             runtime.NumCPU(),
 		RAMGb:                16,
 		DiskGb:               allocDisk,
 	}
 
 	detectTenstorrent := func() bool {
-		if len(ttNodes) == 0 {
+		if len(ttCards) == 0 {
 			return false
 		}
-		model := "Tenstorrent Blackhole"
-		totalGb := len(ttNodes) * 32
-		if snap := runTTSMISnapshot(); snap != nil && len(snap.DeviceInfo) > 0 {
-			mName, perGb := tenstorrentBoardModelAndGb(snap.DeviceInfo[0].BoardInfo.BoardType)
-			model = mName
-			sumGb := 0
-			for _, d := range snap.DeviceInfo {
-				_, g := tenstorrentBoardModelAndGb(d.BoardInfo.BoardType)
-				sumGb += g
+		totalGb := 0
+		var minGen, minWidth int
+		var fwVer string
+		cards := make([]map[string]any, 0, len(ttCards))
+		for _, c := range ttCards {
+			totalGb += c.VRAMGb
+			if fwVer == "" && c.FWVer != "" {
+				fwVer = c.FWVer
 			}
-			if sumGb > 0 {
-				totalGb = sumGb
-			} else {
-				totalGb = len(ttNodes) * perGb
+			if c.PCIeGen > 0 && (minGen == 0 || c.PCIeGen < minGen) {
+				minGen = c.PCIeGen
 			}
+			if c.PCIeWidth > 0 && (minWidth == 0 || c.PCIeWidth < minWidth) {
+				minWidth = c.PCIeWidth
+			}
+			cards = append(cards, map[string]any{"name": c.Model, "vramGb": c.VRAMGb})
 		}
-		specs.GPUModel = model
-		specs.GPUCount = len(ttNodes)
+		specs.GPUModel = ttCards[0].Model
+		specs.GPUCount = len(ttCards)
 		specs.VRAMGb = max(1, totalGb)
 		specs.AcceleratorType = "tenstorrent"
-		perCardGb := max(1, totalGb/max(1, len(ttNodes)))
-		cards := make([]map[string]any, 0, len(ttNodes))
-		for range len(ttNodes) {
-			cards = append(cards, map[string]any{"name": model, "vramGb": perCardGb})
-		}
+		specs.DriverVersion = fwVer
+		specs.PCIeGen = minGen
+		specs.PCIeWidth = minWidth
 		specs.DetectedGPUs = cards
 		return true
 	}
@@ -1400,10 +1611,24 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 		return err
 	}
 
-	// Ensure hugetlbfs roots allow non-root host daemons to create isolated 0700 per-session subdirectories.
+	// Ensure hugetlbfs roots allow non-root host daemons to create isolated 0700 per-session subdirectories,
+	// and pre-allocate at least 2 GiB of 1G hugepages per Tenstorrent ASIC on >=64 GB RAM hosts so concurrent
+	// multi-card Blackhole pods never starve each other of pinned NOC DMA buffers.
 	for _, hp := range []string{"/dev/hugepages", "/dev/hugepages-1G"} {
 		if st, stErr := os.Stat(hp); stErr == nil && st.IsDir() {
 			_ = os.Chmod(hp, os.ModeSticky|0o777)
+		}
+	}
+	if ttNodes := listTenstorrentDevNodes(); len(ttNodes) > 0 {
+		if memRaw, mErr := os.ReadFile("/proc/meminfo"); mErr == nil && parsePageableRAMGbFromMeminfo(string(memRaw)) >= 64 {
+			nrPath := "/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages"
+			if curRaw, hErr := os.ReadFile(nrPath); hErr == nil {
+				cur, _ := strconv.Atoi(strings.TrimSpace(string(curRaw)))
+				want := len(ttNodes) * 2
+				if cur < want {
+					_ = os.WriteFile(nrPath, []byte(strconv.Itoa(want)+"\n"), 0o644)
+				}
+			}
 		}
 	}
 
@@ -1616,6 +1841,33 @@ func collectLocalGPUTelemetry(acceleratorType string) (items []map[string]any, m
 	}
 
 	if acceleratorType == "tenstorrent" {
+		// Prefer passive kernel hwmon sysfs aggregated per physical card (zero /dev/tenstorrent fd opens,
+		// zero TLB/ARC interference with active bare-metal or TT-Metal renter containers).
+		if cards := listTenstorrentPhysicalCards(); len(cards) > 0 {
+			anyTelemetry := false
+			for _, c := range cards {
+				entry := map[string]any{
+					"index":      c.CardIndex,
+					"memTotalMb": c.VRAMGb * 1024,
+				}
+				if c.HasTemp {
+					entry["tempC"] = math.Round(c.TempC*10) / 10
+					if c.TempC > maxTempC {
+						maxTempC = c.TempC
+					}
+					anyTelemetry = true
+				}
+				if c.HasWatts {
+					entry["powerWatts"] = math.Round(c.Watts*10) / 10
+					anyTelemetry = true
+				}
+				items = append(items, entry)
+			}
+			if anyTelemetry || tenstorrentDevicesInUseOnHost() {
+				return items, maxTempC
+			}
+			items = nil
+		}
 		snap := runTTSMISnapshot()
 		if snap == nil {
 			return nil, 0
@@ -2764,16 +3016,28 @@ func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeSta
 				}
 			}
 		}
+		ttCards := listTenstorrentPhysicalCards()
 		if len(o.GPUIndices) > 0 {
-			parts := make([]string, len(o.GPUIndices))
-			for i, idx := range o.GPUIndices {
-				dev := fmt.Sprintf("/dev/tenstorrent/%d", idx)
-				dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
-				parts[i] = strconv.Itoa(idx)
+			seenDevs := map[string]bool{}
+			for _, cardIdx := range o.GPUIndices {
+				if cardIdx >= 0 && cardIdx < len(ttCards) {
+					for _, dev := range ttCards[cardIdx].DevNodes {
+						if !seenDevs[dev] {
+							seenDevs[dev] = true
+							dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
+						}
+					}
+				} else {
+					dev := fmt.Sprintf("/dev/tenstorrent/%d", cardIdx)
+					if !seenDevs[dev] {
+						seenDevs[dev] = true
+						dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
+					}
+				}
 			}
-			if _, hasCustom := o.EnvVars["TT_VISIBLE_DEVICES"]; !hasCustom {
-				dockerArgs = append(dockerArgs, "-e", "TT_VISIBLE_DEVICES="+strings.Join(parts, ","))
-			}
+			// Do NOT inject TT_VISIBLE_DEVICES with host chip indices: Docker `--device` cgroup isolation
+			// exposes only the assigned card's `/dev/tenstorrent/<N>` character nodes, which `tt-umd`
+			// re-indexes locally to `0..K-1` (passing `TT_VISIBLE_DEVICES=2,3` crashes `tt-umd` on Card 1!).
 		} else if ttNodes := listTenstorrentDevNodes(); len(ttNodes) > 0 {
 			for _, dev := range ttNodes {
 				dockerArgs = append(dockerArgs, "--device", dev+":"+dev)
