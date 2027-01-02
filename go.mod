@@ -8,8 +8,11 @@ require (
 	github.com/anacrolix/torrent v1.56.1
 	github.com/coder/websocket v1.8.13
 	github.com/hashicorp/yamux v0.1.2
+	github.com/klauspost/pgzip v1.2.6
 	golang.org/x/time v0.0.0-20220609170525-579cf78fd858
 )
+
+require github.com/klauspost/compress v1.18.0 // indirect
 
 require (
 	github.com/RoaringBitmap/roaring v1.2.3 // indirect

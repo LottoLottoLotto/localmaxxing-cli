@@ -441,7 +441,7 @@ type workspaceArchive struct {
 // openWorkspaceArchive starts tar. live is a workspace still in use, where files changing meanwhile are fine.
 func openWorkspaceArchive(image, sessionID string, live bool) (*workspaceArchive, error) {
 	archive := &workspaceArchive{name: "lmx-save-" + sessionID + "-" + randomHex16()[:8], live: live}
-	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "-cf", "-", "-C", "/workspace", ".")...)
+	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "-S", "-cf", "-", "-C", "/workspace", ".")...)
 	archive.cmd.Stderr = &archive.stderr
 	var err error
 	if archive.stdout, err = archive.cmd.StdoutPipe(); err != nil {

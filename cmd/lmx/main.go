@@ -645,25 +645,30 @@ func fetchJSONContext(ctx context.Context, method, rawURL, key string, body any)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		hints := []string{}
 		matrixEndpoint := strings.Contains(rawURL, inferenceMatrixEndpoint)
+		computeEndpoint := strings.Contains(rawURL, "/api/compute")
 		switch res.StatusCode {
 		case 401:
 			hints = append(hints, "Check --api-key or LMX_API_KEY.")
 		case 400:
-			hints = append(hints, "Run the relevant validate/dry-run command and fix the reported field.")
+			if !computeEndpoint {
+				hints = append(hints, "Run the relevant validate/dry-run command and fix the reported field.")
+			}
 		case 404:
 			if matrixEndpoint {
 				hints = append(hints, "Check --hf-id (the model must exist on Hugging Face), the matrix id, or the API URL.")
-			} else {
+			} else if !computeEndpoint {
 				hints = append(hints, "Check the suite slug or API URL.")
 			}
 		case 409:
 			if matrixEndpoint {
 				hints = append(hints, "This benchmark report was already uploaded. Run `lmx speed-test matrix submissions list` to find it.")
-			} else {
+			} else if !computeEndpoint {
 				hints = append(hints, "Choose a different suite slug; this one already exists.")
 			}
 		case 422:
-			hints = append(hints, "The suite or run shape is valid JSON but incompatible with the API rules.")
+			if !computeEndpoint {
+				hints = append(hints, "The suite or run shape is valid JSON but incompatible with the API rules.")
+			}
 		case 429:
 			hints = append(hints, "Wait for the rate-limit window before submitting again.")
 		case http.StatusUpgradeRequired:

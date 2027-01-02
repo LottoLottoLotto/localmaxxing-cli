@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +51,62 @@ func TestPodThreadVars(t *testing.T) {
 	}{{64, 8, "8"}, {4, 8, "1"}, {6, 0, "6"}} {
 		if got := podThreadVars(c.cores, c.gpus, nil, nil)["OMP_NUM_THREADS"]; got != c.threads {
 			t.Errorf("%d cores, %d GPUs: %s threads", c.cores, c.gpus, got)
+		}
+	}
+}
+
+func TestFormatRemoteExecCommand(t *testing.T) {
+	// Single-string shell command stays intact for `lmx compute exec <id> -- 'echo a && echo b'`
+	if got := formatRemoteExecCommand([]string{"echo a && echo b"}); got != "echo a && echo b" {
+		t.Fatalf("single-string snippet changed: %q", got)
+	}
+	// Multi-token argv with inner spaces/quotes/metachars is POSIX-quoted cleanly like docker exec
+	got := formatRemoteExecCommand([]string{"sh", "-c", "echo 'hi there' && ls /workspace"})
+	want := `sh -c 'echo '\''hi there'\'' && ls /workspace'`
+	if got != want {
+		t.Fatalf("multi-arg exec got %q, want %q", got, want)
+	}
+}
+
+func TestParallelGzipReaderStdlibCompatible(t *testing.T) {
+	input := bytes.Repeat([]byte("parallel gzip stream test line 0123456789\n"), 200_000)
+	r, done := gzipReader(bytes.NewReader(input))
+	compressed, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read compressed: %v", err)
+	}
+	<-done
+	stdGr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatalf("stdlib gzip.NewReader: %v", err)
+	}
+	roundtrip, err := io.ReadAll(stdGr)
+	if err != nil || stdGr.Close() != nil {
+		t.Fatalf("stdlib gunzip: %v", err)
+	}
+	if !bytes.Equal(roundtrip, input) {
+		t.Fatalf("roundtrip mismatch: got %d bytes, want %d", len(roundtrip), len(input))
+	}
+}
+
+func TestCompute409NoSuiteSlugHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"Volume is currently empty","code":"volume_empty"}`))
+	}))
+	defer srv.Close()
+	_, err := fetchJSON("GET", srv.URL+"/api/compute/volumes/v1/download", "bhk_test", nil)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	ce, ok := err.(cliError)
+	if !ok {
+		t.Fatalf("expected cliError, got %T", err)
+	}
+	for _, h := range ce.Hints {
+		if strings.Contains(h, "suite slug") {
+			t.Fatalf("unexpected benchmark suite hint on compute endpoint: %q", h)
 		}
 	}
 }

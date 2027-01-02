@@ -427,7 +427,7 @@ func handleComputeLaunch(args cliArgs) error {
 	} else {
 		body["templateId"] = firstNonEmpty(opt(args, "template"), "pytorch-cuda")
 	}
-	if d := opt(args, "disk"); d != "" {
+	if d := firstNonEmpty(opt(args, "disk"), opt(args, "disk-gb")); d != "" {
 		if n, err := strconv.Atoi(d); err == nil && n > 0 {
 			body["diskGb"] = n
 		}
@@ -641,6 +641,42 @@ func handleComputeSSH(args cliArgs) error {
 	return cmd.Run()
 }
 
+func shellQuotePOSIX(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' || c == ',') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
+// formatRemoteExecCommand preserves single-string shell snippets (`lmx compute exec <id> -- 'a && b'`)
+// while POSIX-quoting multi-token argv invocations (`lmx compute exec <id> -- sh -c "a && b"`) so
+// OpenSSH's remote shell concatenation doesn't split quoted inner arguments.
+func formatRemoteExecCommand(cmdArgs []string) string {
+	if len(cmdArgs) == 0 {
+		return ""
+	}
+	if len(cmdArgs) == 1 {
+		return cmdArgs[0]
+	}
+	quoted := make([]string, len(cmdArgs))
+	for i, a := range cmdArgs {
+		quoted[i] = shellQuotePOSIX(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
 func handleComputeExec(args cliArgs) error {
 	sessionID := positional(args, 2)
 	if sessionID == "" || len(args.positional) < 4 {
@@ -650,7 +686,7 @@ func handleComputeExec(args cliArgs) error {
 	if err != nil {
 		return err
 	}
-	remoteCmd := "[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh; cd /workspace 2>/dev/null || true; " + strings.Join(args.positional[3:], " ")
+	remoteCmd := "[ -f /etc/profile.d/lmx-env.sh ] && . /etc/profile.d/lmx-env.sh; cd /workspace 2>/dev/null || true; " + formatRemoteExecCommand(args.positional[3:])
 	sshArgs := append([]string{"-p", strconv.Itoa(sshPort)}, sshSessionOptions(sessionID, sshHost, sshPort, hostPub)...)
 	sshArgs = append(sshArgs, resolveSSHIdentityFlags(args)...)
 	sshArgs = append(sshArgs, "root@"+sshHost, remoteCmd)

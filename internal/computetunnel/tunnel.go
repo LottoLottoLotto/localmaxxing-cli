@@ -29,12 +29,14 @@ import (
 )
 
 const (
-	DefaultPortMin         = 30000
-	DefaultPortMax         = 31000
-	MaxPortsPerTunnel      = 8
-	MaxActiveTunnels       = 1024
-	DefaultMaxTunnelsPerIP = 16
-	DefaultReauthInterval  = 2 * time.Minute
+	DefaultPortMin                    = 30000
+	DefaultPortMax                    = 31000
+	MaxPortsPerTunnel                 = 8
+	MaxActiveTunnels                  = 1024
+	DefaultMaxTunnelsPerIP            = 16
+	DefaultReauthInterval             = 2 * time.Minute
+	DefaultStreamWindowSize           = 8 * 1024 * 1024 // 8 MiB (~100 MiB/s per stream at 80ms RTT vs 3.2 MiB/s at yamux's 256 KiB default)
+	DefaultProxyResponseHeaderTimeout = 110 * time.Second
 )
 
 // HandshakeResponse is sent by the relay as a single JSON WebSocket text frame
@@ -285,6 +287,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ymCfg.LogOutput = io.Discard
 	ymCfg.EnableKeepAlive = true
 	ymCfg.KeepAliveInterval = 20 * time.Second
+	ymCfg.MaxStreamWindowSize = DefaultStreamWindowSize
 	ymux, err := yamux.Server(nc, ymCfg)
 	if err != nil {
 		tunnelCancel()
@@ -599,7 +602,7 @@ func (s *Server) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 			return stream, nil
 		},
 		DisableCompression:    true,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: DefaultProxyResponseHeaderTimeout,
 		IdleConnTimeout:       30 * time.Second,
 		MaxConnsPerHost:       64,
 	}
@@ -761,6 +764,7 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 	ymCfg.LogOutput = io.Discard
 	ymCfg.EnableKeepAlive = true
 	ymCfg.KeepAliveInterval = 20 * time.Second
+	ymCfg.MaxStreamWindowSize = DefaultStreamWindowSize
 	ymux, err := yamux.Client(nc, ymCfg)
 	if err != nil {
 		tunnelCancel()

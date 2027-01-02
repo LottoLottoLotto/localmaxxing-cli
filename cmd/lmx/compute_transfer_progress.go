@@ -1,7 +1,6 @@
 package main
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/pgzip"
 )
 
 // transferProgress follows one volume transfer. The counters may be written from anywhere; report and its
@@ -162,7 +163,7 @@ func gzipReader(source io.Reader) (compressed *io.PipeReader, done <-chan struct
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		gz, err := gzip.NewWriterLevel(writer, gzip.BestSpeed)
+		gz, err := pgzip.NewWriterLevel(writer, pgzip.BestSpeed)
 		if err == nil {
 			_, err = io.Copy(gz, source)
 		}
