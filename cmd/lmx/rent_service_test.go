@@ -92,3 +92,41 @@ func TestRentInstallServiceDryRunReadsTargetKeyFile(t *testing.T) {
 		t.Fatalf("handleRent install-service --dry-run: %v", err)
 	}
 }
+
+func TestAppleChipParsingAndLaunchdPlistKeepSecretsOutOfPlist(t *testing.T) {
+	chip, fam, variant := parseAppleChipName("Apple M1 (Virtual)")
+	if chip != "Apple M1" || fam != "M1" || variant != "base" {
+		t.Fatalf("parseAppleChipName(M1 Virtual) = (%q, %q, %q)", chip, fam, variant)
+	}
+	chip2, fam2, variant2 := parseAppleChipName("Apple M3 Max (Virtual)")
+	if chip2 != "Apple M3 Max" || fam2 != "M3" || variant2 != "Max" {
+		t.Fatalf("parseAppleChipName(M3 Max Virtual) = (%q, %q, %q)", chip2, fam2, variant2)
+	}
+
+	apiSecret := "bhk_mac_secret_key_999"
+	targetSecret := "sk-emx-mac-target-secret"
+	plist, runner, env := buildRentLaunchdPlist(rentServiceUnitConfig{
+		ServiceName: "com.localmaxxing.lmx-rent-host",
+		BinaryPath:  "/Users/mac/.local/bin/lmx",
+		UserHome:    "/Users/mac",
+		EnvPath:     "/Users/mac/.config/localmaxxing/lmx-rent-host.env",
+		APIURL:      "https://www.localmaxxing.com",
+		APIKey:      apiSecret,
+		TargetKey:   targetSecret,
+		Listings:    []string{"listing_mlx_1"},
+		HostFlags:   []string{"--target", "http://127.0.0.1:7777"},
+	}, "com.localmaxxing.lmx-rent-host", "/Users/mac/.config/localmaxxing/lmx-rent-host-run.sh", "/Users/mac/.config/localmaxxing/lmx-rent-host.log")
+
+	if strings.Contains(plist, apiSecret) || strings.Contains(plist, targetSecret) {
+		t.Fatalf("launchd plist leaked secrets:\n%s", plist)
+	}
+	if strings.Contains(runner, apiSecret) || strings.Contains(runner, targetSecret) {
+		t.Fatalf("launchd runner script leaked secrets:\n%s", runner)
+	}
+	if !strings.Contains(plist, "<string>com.localmaxxing.lmx-rent-host</string>") {
+		t.Fatalf("plist missing label:\n%s", plist)
+	}
+	if !strings.Contains(env, "LMX_API_KEY="+apiSecret) || !strings.Contains(env, "LMX_RENT_TARGET_KEY="+targetSecret) {
+		t.Fatalf("env missing secrets:\n%s", env)
+	}
+}

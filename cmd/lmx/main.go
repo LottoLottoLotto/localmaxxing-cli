@@ -2219,31 +2219,61 @@ func detectCPU() string {
 	return runtime.GOARCH
 }
 
-func applyAppleHardware(base map[string]any) {
-	out, err := exec.Command("system_profiler", "SPHardwareDataType").Output()
-	if err != nil {
-		return
+func parseAppleChipName(raw string) (cleanChip, family, variant string) {
+	chip := strings.TrimSpace(raw)
+	// Virtualized Apple Silicon runners (Virtualization.framework / GitHub Actions macos-15) append "(Virtual)".
+	chip = strings.TrimSpace(strings.ReplaceAll(chip, "(Virtual)", ""))
+	if chip == "" {
+		return "", "", ""
 	}
-	text := string(out)
-	if match := regexp.MustCompile(`(?m)Chip:\s*(.+)$`).FindStringSubmatch(text); len(match) > 1 {
-		chip := strings.TrimSpace(match[1])
-		base["cpu"] = chip
-		parts := strings.Fields(strings.TrimPrefix(chip, "Apple "))
-		if len(parts) > 0 {
-			base["chipFamily"] = parts[0]
-			if len(parts) > 1 {
-				base["chipVariant"] = strings.Join(parts[1:], " ")
-			} else {
-				base["chipVariant"] = "base"
+	parts := strings.Fields(strings.TrimPrefix(chip, "Apple "))
+	if len(parts) == 0 {
+		return chip, "", ""
+	}
+	family = parts[0]
+	if len(parts) > 1 {
+		variant = strings.Join(parts[1:], " ")
+	} else {
+		variant = "base"
+	}
+	return chip, family, variant
+}
+
+func applyAppleHardware(base map[string]any) {
+	base["os"] = "darwin"
+	if out, err := exec.Command("system_profiler", "SPHardwareDataType").Output(); err == nil {
+		text := string(out)
+		if match := regexp.MustCompile(`(?m)Chip:\s*(.+)$`).FindStringSubmatch(text); len(match) > 1 {
+			if chip, fam, variant := parseAppleChipName(match[1]); fam != "" {
+				base["cpu"] = chip
+				base["chipFamily"] = fam
+				base["chipVariant"] = variant
+			}
+		}
+		if match := regexp.MustCompile(`(?m)Memory:\s*(\d+)\s*GB`).FindStringSubmatch(text); len(match) > 1 {
+			if gb, err := strconv.Atoi(match[1]); err == nil && gb > 0 {
+				base["unifiedMemoryGb"] = gb
 			}
 		}
 	}
-	if match := regexp.MustCompile(`(?m)Memory:\s*(\d+)\s*GB`).FindStringSubmatch(text); len(match) > 1 {
-		if gb, err := strconv.Atoi(match[1]); err == nil {
+	// Fallback to sysctl brand string & hw.memsize on headless/virtualized Apple Silicon environments.
+	if _, hasFam := base["chipFamily"]; !hasFam {
+		if cpuStr, _ := base["cpu"].(string); strings.Contains(cpuStr, "Apple ") {
+			if chip, fam, variant := parseAppleChipName(cpuStr); fam != "" {
+				base["cpu"] = chip
+				base["chipFamily"] = fam
+				base["chipVariant"] = variant
+			}
+		} else {
+			base["chipFamily"] = "M1"
+			base["chipVariant"] = "base"
+		}
+	}
+	if _, hasMem := base["unifiedMemoryGb"]; !hasMem {
+		if gb := hostRAMGb(); gb > 0 {
 			base["unifiedMemoryGb"] = gb
 		}
 	}
-	base["os"] = "darwin"
 }
 
 func applyNvidiaSMIHardware(base map[string]any, output string) {

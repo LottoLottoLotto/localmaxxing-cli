@@ -1707,25 +1707,51 @@ func detectLocalComputeSpecsFor(preferredAccel string) detectedHostSpecs {
 		return false
 	}
 
+	detectAppleMetal := func() bool {
+		if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+			return false
+		}
+		hw := map[string]any{"cpu": detectCPU()}
+		applyAppleHardware(hw)
+		chipName, _ := hw["cpu"].(string)
+		if chipName == "" {
+			chipName = "Apple Silicon"
+		}
+		memGb, _ := hw["unifiedMemoryGb"].(int)
+		if memGb <= 0 {
+			memGb = max(8, hostRAMGb())
+		}
+		specs.GPUModel = chipName
+		specs.GPUCount = 1
+		specs.VRAMGb = memGb
+		specs.AcceleratorType = "metal"
+		specs.DetectedGPUs = []map[string]any{{"name": chipName, "vramGb": memGb}}
+		return true
+	}
+
 	switch pref {
 	case "tenstorrent", "tt":
 		detectTenstorrent()
 	case "cuda", "nvidia":
 		detectCUDA()
+	case "metal", "apple":
+		detectAppleMetal()
 	case "cpu":
 		// Keep CPU defaults.
 	default:
-		if !detectCUDA() {
-			detectTenstorrent()
+		if !detectCUDA() && !detectTenstorrent() {
+			detectAppleMetal()
 		}
 	}
 	if specs.TotalBoxAccelerators < specs.GPUCount {
 		specs.TotalBoxAccelerators = max(1, specs.GPUCount)
 	}
 
-	// Detect pageable system RAM from /proc/meminfo (excluding pinned Hugetlb pages).
+	// Detect pageable system RAM from /proc/meminfo on Linux (excluding pinned Hugetlb pages), or sysctl hw.memsize on macOS.
 	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
 		specs.RAMGb = parsePageableRAMGbFromMeminfo(string(b))
+	} else if gb := hostRAMGb(); gb > 0 {
+		specs.RAMGb = gb
 	}
 	return specs
 }

@@ -14,6 +14,83 @@ import (
 
 var rentServiceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
+func rentLaunchdPaths(rawName string) (label, plistPath, envPath, runnerPath string, err error) {
+	base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(rawName), ".service"), ".plist")
+	if base == "" {
+		base = "lmx-rent-host"
+	}
+	if !rentServiceNameRe.MatchString(base) {
+		return "", "", "", "", cliError{"invalid_option", fmt.Sprintf("Invalid --name %q (use letters, digits, ., _, -).", rawName), nil, nil}
+	}
+	home, hErr := os.UserHomeDir()
+	if hErr != nil {
+		return "", "", "", "", hErr
+	}
+	cfgBase := os.Getenv("XDG_CONFIG_HOME")
+	if cfgBase == "" {
+		cfgBase = filepath.Join(home, ".config")
+	}
+	label = "com.localmaxxing." + base
+	plistPath = filepath.Join(home, "Library", "LaunchAgents", label+".plist")
+	envPath = filepath.Join(cfgBase, "localmaxxing", base+".env")
+	runnerPath = filepath.Join(cfgBase, "localmaxxing", base+"-run.sh")
+	return label, plistPath, envPath, runnerPath, nil
+}
+
+func xmlEscapePlist(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
+}
+
+func buildRentLaunchdPlist(c rentServiceUnitConfig, label, runnerPath, logPath string) (plistContent, runnerScript, envContent string) {
+	_, envContent = buildRentSystemdUnit(c)
+	var shArgs []string
+	shArgs = append(shArgs, strconv.Quote(c.BinaryPath), "rent", "host")
+	for _, id := range c.Listings {
+		shArgs = append(shArgs, strconv.Quote(id))
+	}
+	for _, f := range c.HostFlags {
+		shArgs = append(shArgs, strconv.Quote(f))
+	}
+	runnerScript = fmt.Sprintf("#!/bin/sh\nset -eu\nif [ -f %s ]; then\n  set -a\n  . %s\n  set +a\nfi\nexec %s\n",
+		strconv.Quote(c.EnvPath), strconv.Quote(c.EnvPath), strings.Join(shArgs, " "))
+
+	workDir := firstNonEmpty(c.UserHome, "/tmp")
+	pathVal := firstNonEmpty(c.PathEnv, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+	plistContent = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>%s</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>%s</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, xmlEscapePlist(label), xmlEscapePlist(runnerPath), xmlEscapePlist(workDir), xmlEscapePlist(pathVal), xmlEscapePlist(logPath), xmlEscapePlist(logPath))
+	return plistContent, runnerScript, envContent
+}
+
 func rentSystemdPaths(rawName string) (serviceName, unitPath, envPath string, err error) {
 	base := strings.TrimSuffix(strings.TrimSpace(rawName), ".service")
 	if base == "" {
@@ -186,7 +263,7 @@ func handleRentInstallService(args cliArgs) error {
 		return err
 	}
 
-	unitText, envText := buildRentSystemdUnit(rentServiceUnitConfig{
+	cfg := rentServiceUnitConfig{
 		ServiceName:  svcName,
 		BinaryPath:   exePath,
 		UserHome:     home,
@@ -198,7 +275,78 @@ func handleRentInstallService(args cliArgs) error {
 		DiscoveryKey: strings.TrimSpace(os.Getenv("EMX_API_KEY")),
 		Listings:     listings,
 		HostFlags:    hostFlags,
-	})
+	}
+
+	if runtime.GOOS == "darwin" {
+		label, plistPath, macEnvPath, runnerPath, lErr := rentLaunchdPaths(opt(args, "name"))
+		if lErr != nil {
+			return lErr
+		}
+		cfg.ServiceName = label
+		cfg.EnvPath = macEnvPath
+		logPath := filepath.Join(filepath.Dir(macEnvPath), strings.TrimPrefix(label, "com.localmaxxing.")+".log")
+		plistText, runnerText, macEnvText := buildRentLaunchdPlist(cfg, label, runnerPath, logPath)
+		if hasFlag(args, "dry-run") {
+			if hasFlag(args, "json") || !humanOutput(args) {
+				printJSON(args, map[string]any{
+					"serviceName":  label,
+					"servicePath":  plistPath,
+					"envPath":      macEnvPath,
+					"runnerPath":   runnerPath,
+					"listings":     listings,
+					"target":       target,
+					"hasTargetKey": targetKey != "",
+					"unit":         plistText,
+				})
+				return nil
+			}
+			fmt.Printf("# %s\n%s\n# %s (0600, keys redacted)\nLMX_API_URL=%s\nLMX_API_KEY=%s...\n",
+				plistPath, plistText, macEnvPath, apiURL(args), key[:min(10, len(key))])
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(macEnvPath), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(macEnvPath, []byte(macEnvText), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(runnerPath, []byte(runnerText), 0o700); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(plistPath, []byte(plistText), 0o600); err != nil {
+			return err
+		}
+		started := false
+		if !hasFlag(args, "no-start") {
+			domain := fmt.Sprintf("gui/%d", os.Getuid())
+			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
+			if out, bErr := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); bErr != nil {
+				if out2, lErr2 := exec.Command("launchctl", "load", "-w", plistPath).CombinedOutput(); lErr2 != nil {
+					return cliError{"launchd_failed", fmt.Sprintf("launchctl bootstrap/load failed: %s / %s", strings.TrimSpace(string(out)), strings.TrimSpace(string(out2))), nil, nil}
+				}
+			}
+			started = true
+		}
+		if hasFlag(args, "json") || !humanOutput(args) {
+			printJSON(args, map[string]any{
+				"serviceName": label,
+				"servicePath": plistPath,
+				"envPath":     macEnvPath,
+				"runnerPath":  runnerPath,
+				"listings":    listings,
+				"target":      target,
+				"started":     started,
+			})
+			return nil
+		}
+		fmt.Printf("Installed macOS LaunchAgent %s (env: %s, started=%v).\n", plistPath, macEnvPath, started)
+		return nil
+	}
+
+	unitText, envText := buildRentSystemdUnit(cfg)
 
 	if hasFlag(args, "dry-run") {
 		if hasFlag(args, "json") || !humanOutput(args) {
@@ -222,7 +370,7 @@ func handleRentInstallService(args cliArgs) error {
 	}
 
 	if runtime.GOOS != "linux" {
-		return cliError{"unsupported_platform", "lmx rent install-service writes a Linux systemd user unit; on macOS use a launchd plist in ~/Library/LaunchAgents (use --dry-run to view the command).", nil, nil}
+		return cliError{"unsupported_platform", "lmx rent install-service supports Linux systemd and macOS launchd (use --dry-run to view the command).", nil, nil}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(envPath), 0o700); err != nil {
@@ -273,8 +421,32 @@ func handleRentInstallService(args cliArgs) error {
 }
 
 func handleRentUninstallService(args cliArgs) error {
+	if runtime.GOOS == "darwin" {
+		label, plistPath, envPath, runnerPath, err := rentLaunchdPaths(opt(args, "name"))
+		if err != nil {
+			return err
+		}
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		if exec.Command("launchctl", "bootout", domain, plistPath).Run() != nil {
+			_ = exec.Command("launchctl", "unload", plistPath).Run()
+		}
+		removedPlist := os.Remove(plistPath) == nil
+		removedEnv := os.Remove(envPath) == nil
+		_ = os.Remove(runnerPath)
+		if hasFlag(args, "json") || !humanOutput(args) {
+			printJSON(args, map[string]any{
+				"serviceName": label,
+				"servicePath": plistPath,
+				"envPath":     envPath,
+				"removed":     removedPlist || removedEnv,
+			})
+			return nil
+		}
+		fmt.Printf("Removed %s and %s.\n", plistPath, envPath)
+		return nil
+	}
 	if runtime.GOOS != "linux" {
-		return cliError{"unsupported_platform", "lmx rent uninstall-service manages Linux systemd user units.", nil, nil}
+		return cliError{"unsupported_platform", "lmx rent uninstall-service supports Linux systemd and macOS launchd.", nil, nil}
 	}
 	svcName, svcPath, envPath, err := rentSystemdPaths(opt(args, "name"))
 	if err != nil {
@@ -298,8 +470,30 @@ func handleRentUninstallService(args cliArgs) error {
 }
 
 func handleRentServiceStatus(args cliArgs) error {
+	if runtime.GOOS == "darwin" {
+		label, plistPath, envPath, _, err := rentLaunchdPaths(opt(args, "name"))
+		if err != nil {
+			return err
+		}
+		domainTarget := fmt.Sprintf("gui/%d/%s", os.Getuid(), label)
+		out, runErr := exec.Command("launchctl", "print", domainTarget).CombinedOutput()
+		if hasFlag(args, "json") || !humanOutput(args) {
+			printJSON(args, map[string]any{
+				"serviceName": label,
+				"servicePath": plistPath,
+				"envPath":     envPath,
+				"loaded":      runErr == nil,
+				"output":      strings.TrimSpace(string(out)),
+			})
+			return nil
+		}
+		if len(out) > 0 {
+			fmt.Print(string(out))
+		}
+		return runErr
+	}
 	if runtime.GOOS != "linux" {
-		return cliError{"unsupported_platform", "lmx rent service-status inspects Linux systemd user units.", nil, nil}
+		return cliError{"unsupported_platform", "lmx rent service-status supports Linux systemd and macOS launchd.", nil, nil}
 	}
 	svcName, svcPath, envPath, err := rentSystemdPaths(opt(args, "name"))
 	if err != nil {
