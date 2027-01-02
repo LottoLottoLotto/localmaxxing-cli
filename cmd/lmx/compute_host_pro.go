@@ -692,6 +692,24 @@ func handleComputeSelfTest(args cliArgs) error {
 		return err
 	}
 	base := apiURL(args)
+	targetAccel := specs.AcceleratorType
+	if mRes, mErr := fetchJSON("GET", base+"/api/compute/machines/"+url.PathEscape(mid), key, nil); mErr == nil {
+		mRaw, _ := json.Marshal(mRes)
+		var mOut struct {
+			Machine struct {
+				AcceleratorType string `json:"acceleratorType"`
+			} `json:"machine"`
+		}
+		_ = json.Unmarshal(mRaw, &mOut)
+		if mOut.Machine.AcceleratorType != "" {
+			targetAccel = mOut.Machine.AcceleratorType
+		}
+	}
+	if opt(args, "accelerator") == "" && targetAccel != "" && targetAccel != specs.AcceleratorType {
+		specs = detectLocalComputeSpecsFor(targetAccel)
+		checks = runHostVerificationChecks(specs)
+	}
+
 	launchBody := map[string]any{
 		"machineId":    mid,
 		"sshPublicKey": pubKey,
@@ -811,8 +829,13 @@ func handleComputeSelfTest(args cliArgs) error {
 	}
 
 	probeCmd := "echo SELF_TEST_EXEC_OK && echo probe_data > /workspace/.selftest && sync && rm -f /workspace/.selftest && df -Pk /workspace | tail -n 1"
-	if specs.AcceleratorType == "cuda" {
+	switch targetAccel {
+	case "cuda":
 		probeCmd += " && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
+	case "tenstorrent":
+		probeCmd += " && test -d /dev/tenstorrent && ls /dev/tenstorrent"
+	case "rocm":
+		probeCmd += " && test -e /dev/kfd"
 	}
 	execRes, exErr := fetchJSON("POST", base+"/api/compute/sessions/"+url.PathEscape(sid)+"/exec", key, map[string]any{
 		"command":        []string{"sh", "-c", probeCmd},
