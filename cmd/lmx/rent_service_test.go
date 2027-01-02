@@ -102,6 +102,10 @@ func TestAppleChipParsingAndLaunchdPlistKeepSecretsOutOfPlist(t *testing.T) {
 	if chip2 != "Apple M3 Max" || fam2 != "M3" || variant2 != "Max" {
 		t.Fatalf("parseAppleChipName(M3 Max Virtual) = (%q, %q, %q)", chip2, fam2, variant2)
 	}
+	chip3, fam3, variant3 := parseAppleChipName("Apple M5 Ultra")
+	if chip3 != "Apple M5 Ultra" || fam3 != "M5" || variant3 != "Ultra" {
+		t.Fatalf("parseAppleChipName(M5 Ultra) = (%q, %q, %q)", chip3, fam3, variant3)
+	}
 
 	apiSecret := "bhk_mac_secret_key_999"
 	targetSecret := "sk-emx-mac-target-secret"
@@ -125,6 +129,12 @@ func TestAppleChipParsingAndLaunchdPlistKeepSecretsOutOfPlist(t *testing.T) {
 	}
 	if !strings.Contains(plist, "<string>com.localmaxxing.lmx-rent-host</string>") {
 		t.Fatalf("plist missing label:\n%s", plist)
+	}
+	if !strings.Contains(plist, "<key>ProcessType</key>\n  <string>Interactive</string>") {
+		t.Fatalf("plist missing ProcessType=Interactive (prevents E-core/App Nap throttling):\n%s", plist)
+	}
+	if !strings.Contains(runner, "/usr/bin/caffeinate -ism") {
+		t.Fatalf("runner script missing caffeinate -ism sleep prevention:\n%s", runner)
 	}
 	if !strings.Contains(env, "LMX_API_KEY="+apiSecret) || !strings.Contains(env, "LMX_RENT_TARGET_KEY="+targetSecret) {
 		t.Fatalf("env missing secrets:\n%s", env)

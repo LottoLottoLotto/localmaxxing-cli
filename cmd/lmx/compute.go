@@ -543,8 +543,10 @@ func handleComputeLaunch(args cliArgs) error {
 	}
 	if img := opt(args, "image"); img != "" {
 		body["dockerImage"] = img
+	} else if tpl := opt(args, "template"); tpl != "" {
+		body["templateId"] = tpl
 	} else {
-		body["templateId"] = firstNonEmpty(opt(args, "template"), "pytorch-cuda")
+		body["dockerImage"] = "ghcr.io/lottolottolotto/localmaxxing-compute:@auto"
 	}
 	if d := firstNonEmpty(opt(args, "disk"), opt(args, "disk-gb")); d != "" {
 		if n, err := strconv.Atoi(d); err == nil && n > 0 {
@@ -1884,7 +1886,10 @@ const computeFirewallMarkerVersion = "v3-strict-top-chain"
 // 2. INPUT position 1 -> LMX-COMPUTE-IN (strictly ABOVE any host SSH / UFW ACCEPT rules):
 //    blocks 100% of new connections from lmx-compute0 to any host IP (protecting host sshd, vLLM, emx, Tailscale, etc.).
 // 3. IPv6 INPUT & FORWARD / DOCKER-USER -> blocks all IPv6 traffic from lmx-compute0.
-func handleComputeSetupFirewall(_ cliArgs) error {
+func handleComputeSetupFirewall(args cliArgs) error {
+	if runtime.GOOS == "darwin" {
+		return handleComputeSetupFirewallDarwin(args)
+	}
 	if err := ensureComputeNetwork(); err != nil {
 		return err
 	}
@@ -2011,6 +2016,9 @@ func handleComputeSetupFirewall(_ cliArgs) error {
 }
 
 func checkComputeFirewallActive() bool {
+	if runtime.GOOS == "darwin" {
+		return checkComputeFirewallActiveDarwin()
+	}
 	// Direct iptables check if running with CAP_NET_ADMIN: verify top-of-chain LMX-COMPUTE-FWD and LMX-COMPUTE-IN jumps exist,
 	// and that LMX-COMPUTE-FWD sits ABOVE `-A DOCKER-USER -j RETURN`.
 	if exec.Command("iptables", "-C", "DOCKER-USER", "-i", computeBridgeIfName, "-j", "LMX-COMPUTE-FWD").Run() == nil &&
@@ -2047,6 +2055,7 @@ func isApprovedComputeTemplateImage(img string) bool {
 		"vllm/vllm-openai:",
 		"jupyter/scipy-notebook:",
 		"ghcr.io/tenstorrent/",
+		"ghcr.io/cirruslabs/macos-",
 		"ghcr.io/lottolottolotto/localmaxxing-compute:",
 		"nvidia/cuda:",
 		"rocm/pytorch:",
@@ -2066,6 +2075,9 @@ func hostFreeDiskGb() int64 {
 func readContainerSSHFingerprintOnce(containerID string) string {
 	if containerID == "" {
 		return ""
+	}
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return readTartSSHFingerprintOnce(vmName)
 	}
 	out, err := exec.Command("docker", "exec", containerID, "ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub").Output()
 	if err != nil {
@@ -2226,15 +2238,21 @@ func tenstorrentDevicesInUseOnHost() bool {
 
 func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 	dockerOK := exec.Command("docker", "info").Run() == nil
+	tartOK := specs.AcceleratorType == "metal" && exec.Command("tart", "--version").Run() == nil
+	runtimeOK := dockerOK || tartOK
 	ttHugeOK := specs.AcceleratorType != "tenstorrent" || hostHugepagesKb() >= 1024*1024
 	gpuOK := specs.AcceleratorType == "cpu" ||
 		(specs.AcceleratorType == "cuda" && exec.Command("nvidia-smi", "-L").Run() == nil) ||
-		(specs.AcceleratorType == "tenstorrent" && len(listTenstorrentDevNodes()) > 0 && ttHugeOK)
+		(specs.AcceleratorType == "tenstorrent" && len(listTenstorrentDevNodes()) > 0 && ttHugeOK) ||
+		(specs.AcceleratorType == "metal" && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && specs.VRAMGb > 0)
 	res := map[string]any{
 		"firewallActive": checkComputeFirewallActive(),
-		"dockerReady":    dockerOK,
+		"dockerReady":    runtimeOK,
 		"gpuReady":       gpuOK,
 		"freeDiskGb":     hostFreeDiskGb(),
+	}
+	if specs.AcceleratorType == "metal" {
+		res["tartReady"] = tartOK
 	}
 	if bw := measureHostDiskBandwidthMBps(); bw > 0 {
 		res["diskBwMbps"] = bw
@@ -2258,7 +2276,11 @@ func runHostVerificationChecks(specs detectedHostSpecs) map[string]any {
 		"hwClass": hwClass,
 		"ramGb":   specs.RAMGb,
 	}
-	if len(specs.DetectedGPUs) > 0 {
+	if specs.AcceleratorType == "metal" {
+		hwReport["chip"] = specs.GPUModel
+		hwReport["unifiedMemoryGb"] = specs.VRAMGb
+	}
+	if len(specs.DetectedGPUs) > 0 && specs.AcceleratorType != "metal" {
 		hwReport["gpus"] = specs.DetectedGPUs
 	}
 	res["hardwareReport"] = hwReport
@@ -2279,6 +2301,10 @@ func collectLocalGPUTelemetry(acceleratorType string) (items []map[string]any, m
 		}
 		v, err := strconv.ParseFloat(t, 64)
 		return v, err == nil && v >= 0
+	}
+
+	if acceleratorType == "metal" {
+		return collectAppleMetalTelemetry(), 0
 	}
 
 	if acceleratorType == "tenstorrent" {
@@ -2774,7 +2800,7 @@ func handleComputeInstallService(args cliArgs) error {
 	}
 
 	svcName, svcPath, envPath := computeSystemdPaths(opt(args, "accelerator"))
-	unitText, envText := buildComputeSystemdUnit(computeServiceUnitConfig{
+	svcCfg := computeServiceUnitConfig{
 		BinaryPath: exePath,
 		HostUser:   targetUser,
 		UserHome:   uInfo.HomeDir,
@@ -2782,7 +2808,11 @@ func handleComputeInstallService(args cliArgs) error {
 		APIKey:     key,
 		EnvPath:    envPath,
 		HostFlags:  hostFlags,
-	})
+	}
+	if runtime.GOOS == "darwin" {
+		return handleComputeInstallServiceDarwin(args, svcCfg, uInfo)
+	}
+	unitText, envText := buildComputeSystemdUnit(svcCfg)
 
 	if hasFlag(args, "dry-run") {
 		if hasFlag(args, "json") {
@@ -2827,6 +2857,9 @@ func handleComputeInstallService(args cliArgs) error {
 }
 
 func handleComputeUninstallService(args cliArgs) error {
+	if runtime.GOOS == "darwin" {
+		return handleComputeUninstallServiceDarwin(args)
+	}
 	if os.Geteuid() != 0 {
 		return cliError{"root_required", "Uninstalling the systemd service requires root privileges (run with sudo).", nil, nil}
 	}
@@ -2840,6 +2873,9 @@ func handleComputeUninstallService(args cliArgs) error {
 }
 
 func handleComputeServiceStatus(args cliArgs) error {
+	if runtime.GOOS == "darwin" {
+		return handleComputeServiceStatusDarwin(args)
+	}
 	svcName, _, _ := computeSystemdPaths(opt(args, "accelerator"))
 	cmd := exec.Command("systemctl", "status", "--no-pager", svcName)
 	cmd.Stdout = os.Stdout
@@ -2978,6 +3014,9 @@ func collectContainerLogsTail(containerID string) string {
 	if containerID == "" {
 		return ""
 	}
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return collectTartLogsTail(vmName)
+	}
 	var buf strings.Builder
 	if out, err := exec.Command("docker", "logs", "--tail", "60", containerID).CombinedOutput(); err == nil && len(out) > 0 {
 		s := strings.TrimSpace(string(out))
@@ -3040,6 +3079,9 @@ func pickFreeHostPort(preferred int, bindLocalOnly bool, reserved map[int]bool) 
 }
 
 func containerWorkspaceBytes(containerID string) int64 {
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return tartWorkspaceBytes(vmName)
+	}
 	return containerDirBytes(containerID, "/workspace")
 }
 
@@ -3064,6 +3106,9 @@ func containerTotalWritableBytes(containerID string) int64 {
 	if containerID == "" {
 		return 0
 	}
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return tartTotalWritableBytes(vmName)
+	}
 	out, err := exec.Command("docker", "inspect", "--size", "--format",
 		`{{if .SizeRw}}{{.SizeRw}}{{else}}0{{end}}{{range .Mounts}}{{if eq .Type "volume"}}{{"\n"}}{{.Destination}}{{end}}{{end}}`, containerID).Output()
 	if err != nil {
@@ -3076,6 +3121,9 @@ func containerTotalWritableBytes(containerID string) int64 {
 
 // containerExitReason says why a pod's container no longer runs; empty while it does, or while docker cannot tell.
 func containerExitReason(containerID string) string {
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return tartExitReason(vmName)
+	}
 	out, err := exec.Command("docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", containerID).CombinedOutput()
 	if err != nil {
 		if strings.Contains(strings.ToLower(string(out)), "no such object") {
@@ -3107,10 +3155,10 @@ func validateComputeRuntime(rt string) (normalized string, isolationTier string,
 	switch s {
 	case "", "runc", "nvidia":
 		return s, "docker", nil
-	case "sysbox-runc", "kata-runtime", "kata", "runsc":
+	case "sysbox-runc", "kata-runtime", "kata", "runsc", "tart":
 		return s, "vm", nil
 	default:
-		return "", "", fmt.Errorf("unsupported --runtime %q (allowed: runc, nvidia, sysbox-runc, kata-runtime, runsc)", rt)
+		return "", "", fmt.Errorf("unsupported --runtime %q (allowed: runc, nvidia, sysbox-runc, kata-runtime, runsc, tart)", rt)
 	}
 }
 
@@ -3323,6 +3371,9 @@ func scrubTenstorrentDeviceMemory(parentCtx context.Context, gpuIndices []int) {
 }
 
 func startComputeContainer(ctx context.Context, o computeStartOpts) (*computeStartedPod, error) {
+	if o.Runtime == "tart" || (runtime.GOOS == "darwin" && o.AcceleratorType == "metal" && o.Runtime == "") {
+		return startTartComputeVM(ctx, o)
+	}
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("docker not found on PATH: %w", err)
 	}
@@ -3748,7 +3799,7 @@ func loadSavedComputeMachineID(baseURL, accel string) string {
 			return id
 		}
 		// Only fall back to legacy unqualified `baseKey` if NO accelerator-scoped entry exists yet for this host.
-		for _, other := range []string{"cuda", "tenstorrent", "rocm", "cpu"} {
+		for _, other := range []string{"cuda", "tenstorrent", "rocm", "metal", "cpu"} {
 			if strings.TrimSpace(m[baseKey+"|"+other]) != "" {
 				return ""
 			}
@@ -3758,7 +3809,7 @@ func loadSavedComputeMachineID(baseURL, accel string) string {
 	if id := strings.TrimSpace(m[baseKey]); id != "" {
 		return id
 	}
-	for _, a := range []string{"cuda", "tenstorrent", "rocm", "cpu"} {
+	for _, a := range []string{"cuda", "tenstorrent", "rocm", "metal", "cpu"} {
 		if id := strings.TrimSpace(m[baseKey+"|"+a]); id != "" {
 			return id
 		}
@@ -3911,6 +3962,12 @@ func savePersistedActivePods(machineID string, states []persistedComputePodState
 
 func reattachOrCleanupComputeContainers(machineID, relayURL, bearerKey string) ([]persistedComputePodState, []unsavedComputePod) {
 	persisted := loadPersistedActivePods(machineID)
+	var reattached []persistedComputePodState
+	var unsaved []unsavedComputePod
+	if tRe, tUn := reattachOrCleanupTartVMs(machineID, persisted); len(tRe) > 0 || len(tUn) > 0 {
+		reattached = append(reattached, tRe...)
+		unsaved = append(unsaved, tUn...)
+	}
 	filterArgs := []string{
 		"ps", "-a",
 		"--filter", "label=lmx.compute.managed=1",
@@ -3921,10 +3978,8 @@ func reattachOrCleanupComputeContainers(machineID, relayURL, bearerKey string) (
 	filterArgs = append(filterArgs, "--format", "{{.ID}}\t{{.Label \"lmx.compute.session\"}}\t{{.Label \"lmx.compute.volume\"}}\t{{.Image}}")
 	out, err := exec.Command("docker", filterArgs...).Output()
 	if err != nil {
-		return nil, nil
+		return reattached, unsaved
 	}
-	var reattached []persistedComputePodState
-	var unsaved []unsavedComputePod
 	for line := range strings.Lines(string(out)) {
 		fields := strings.Split(strings.TrimRight(line, "\n"), "\t")
 		if len(fields) != 4 || fields[0] == "" {
@@ -4095,6 +4150,14 @@ func prepullComputeImages(images []string) {
 }
 
 func stopComputeContainer(containerID, sessionID string) {
+	if vmName, ok := isTartContainerID(containerID); ok {
+		stopTartComputeVM(vmName, sessionID, false)
+		return
+	}
+	if sessionID != "" && tartExistingWorkspaceMountDir(sessionID) != "" {
+		stopTartComputeVM("lmx-vm-"+sessionID, sessionID, false)
+		return
+	}
 	if containerID != "" {
 		// Unlink any root-owned hugepage files inside the container's isolated hugetlbfs mount before removal.
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -4160,6 +4223,10 @@ func handleComputeHost(args cliArgs) error {
 		return cliError{"invalid_argument", schedErr.Error(), nil, nil}
 	}
 	specs := detectLocalComputeSpecsFor(opt(args, "accelerator"))
+	if specs.AcceleratorType == "metal" && containerRuntime == "" {
+		containerRuntime = "tart"
+		isolationTier = "vm"
+	}
 	machineID := opt(args, "machine-id")
 	// saveOnly: nothing can be rented out, but an earlier run left files to be saved.
 	saveOnly := false
@@ -4613,7 +4680,11 @@ func handleComputeHost(args cliArgs) error {
 			pod.tunnel = nil
 		}
 		// Gracefully, so that buffered writes reach /workspace.
-		_ = exec.Command("docker", "stop", "-t", "10", pod.containerID).Run()
+		if vmName, ok := isTartContainerID(pod.containerID); ok {
+			stopTartComputeVM(vmName, pod.sessionID, true)
+		} else {
+			_ = exec.Command("docker", "stop", "-t", "10", pod.containerID).Run()
+		}
 		startSave(pod)
 	}
 
@@ -4627,7 +4698,13 @@ func handleComputeHost(args cliArgs) error {
 	}
 
 	// Clean up stale renter images older than 7 days on idle startup so host disk stays healthy.
-	_ = exec.Command("docker", "image", "prune", "-f", "--filter", "until=168h").Run()
+	if containerRuntime != "tart" {
+		_ = exec.Command("docker", "image", "prune", "-f", "--filter", "until=168h").Run()
+	}
+	runPrepull := prepullComputeImages
+	if containerRuntime == "tart" {
+		runPrepull = prepullTartImages
+	}
 	if custom := opt(args, "prepull-images"); custom != "" {
 		var images []string
 		for part := range strings.SplitSeq(custom, ",") {
@@ -4635,13 +4712,13 @@ func handleComputeHost(args cliArgs) error {
 				images = append(images, image)
 			}
 		}
-		go prepullComputeImages(images)
+		go runPrepull(images)
 	} else if !hasFlag(args, "no-prepull") && !saveOnly {
 		images := computeTemplateImages(apiURL(args), specs.AcceleratorType, specs.DriverVersion)
 		if !hasFlag(args, "prepull") {
 			images = images[:min(1, len(images))]
 		}
-		go prepullComputeImages(images)
+		go runPrepull(images)
 	}
 
 	fmt.Printf("Hosting compute on %s (heartbeat 3s idle / 10s active; 15m re-validation; Ctrl+C to stop)...\n", apiURL(args))

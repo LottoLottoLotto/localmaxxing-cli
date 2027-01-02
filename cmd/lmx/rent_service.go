@@ -52,8 +52,9 @@ func buildRentLaunchdPlist(c rentServiceUnitConfig, label, runnerPath, logPath s
 	for _, f := range c.HostFlags {
 		shArgs = append(shArgs, strconv.Quote(f))
 	}
-	runnerScript = fmt.Sprintf("#!/bin/sh\nset -eu\nif [ -f %s ]; then\n  set -a\n  . %s\n  set +a\nfi\nexec %s\n",
-		strconv.Quote(c.EnvPath), strconv.Quote(c.EnvPath), strings.Join(shArgs, " "))
+	cmdStr := strings.Join(shArgs, " ")
+	runnerScript = fmt.Sprintf("#!/bin/sh\nset -eu\nif [ -f %s ]; then\n  set -a\n  . %s\n  set +a\nfi\nif [ -x /usr/bin/caffeinate ]; then\n  exec /usr/bin/caffeinate -ism %s\nfi\nexec %s\n",
+		strconv.Quote(c.EnvPath), strconv.Quote(c.EnvPath), cmdStr, cmdStr)
 
 	workDir := firstNonEmpty(c.UserHome, "/tmp")
 	pathVal := firstNonEmpty(c.PathEnv, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
@@ -68,6 +69,8 @@ func buildRentLaunchdPlist(c rentServiceUnitConfig, label, runnerPath, logPath s
     <string>/bin/sh</string>
     <string>%s</string>
   </array>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>WorkingDirectory</key>
   <string>%s</string>
   <key>EnvironmentVariables</key>

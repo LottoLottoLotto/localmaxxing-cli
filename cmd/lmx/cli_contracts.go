@@ -80,7 +80,7 @@ var extraOptionNames = map[string]bool{
 	"amount": true, "install": true, "remove": true, "http": true,
 	"daily": true, "monthly": true, "clear-daily": true, "clear-monthly": true, "enable": true, "disable": true,
 	"threshold": true, "monthly-cap": true, "save-card": true, "max-minutes": true, "allow-uncapped-disk": true,
-	"limit": true, "ttl": true, "subkey": true, "delete-source": true,
+	"limit": true, "ttl": true, "subkey": true, "delete-source": true, "vm-subnet": true,
 }
 
 func knownOptionName(name string) bool {

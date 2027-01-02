@@ -758,6 +758,8 @@ func handleComputeSelfTest(args cliArgs) error {
 		launchBody["dockerImage"] = img
 	} else if tpl := strings.TrimSpace(opt(args, "template")); tpl != "" {
 		launchBody["templateId"] = tpl
+	} else if targetAccel == "metal" {
+		launchBody["dockerImage"] = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
 	} else {
 		launchBody["dockerImage"] = "ubuntu:24.04"
 	}

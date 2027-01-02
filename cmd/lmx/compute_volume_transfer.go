@@ -431,17 +431,30 @@ func volumeTarArgs(name, image, sessionID, mode string, caps []string, tarArgs .
 
 // workspaceArchive streams a session's /workspace as .tar. Its end is io.EOF only if tar succeeded.
 type workspaceArchive struct {
-	cmd    *exec.Cmd
-	name   string
-	stdout io.ReadCloser
-	stderr bytes.Buffer
-	live   bool
+	cmd        *exec.Cmd
+	name       string
+	stdout     io.ReadCloser
+	stderr     bytes.Buffer
+	live       bool
+	isLocalTar bool
 }
 
 // openWorkspaceArchive starts tar. live is a workspace still in use, where files changing meanwhile are fine.
 func openWorkspaceArchive(image, sessionID string, live bool) (*workspaceArchive, error) {
 	archive := &workspaceArchive{name: "lmx-save-" + sessionID + "-" + randomHex16()[:8], live: live}
-	archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "--exclude=./lost+found", "-S", "-cf", "-", "-C", "/workspace", ".")...)
+	if wsDir := tartExistingWorkspaceMountDir(sessionID); wsDir != "" {
+		archive.isLocalTar = true
+		archive.cmd = exec.Command("tar",
+			"--exclude=./lost+found",
+			"--exclude=./.DS_Store",
+			"--exclude=./.fseventsd",
+			"--exclude=./.Spotlight-V100",
+			"--exclude=./.Trashes",
+			"-cf", "-", "-C", wsDir, ".",
+		)
+	} else {
+		archive.cmd = exec.Command("docker", volumeTarArgs(archive.name, image, sessionID, "ro", []string{"DAC_OVERRIDE"}, "--exclude=./lost+found", "-S", "-cf", "-", "-C", "/workspace", ".")...)
+	}
 	archive.cmd.Stderr = &archive.stderr
 	var err error
 	if archive.stdout, err = archive.cmd.StdoutPipe(); err != nil {
@@ -478,7 +491,9 @@ func (a *workspaceArchive) Close() error {
 	if a.cmd.ProcessState == nil {
 		// stop first: docker does not remove a container while output of it waits for a client that is there.
 		a.stop()
-		_ = exec.Command("docker", "rm", "-f", a.name).Run()
+		if !a.isLocalTar {
+			_ = exec.Command("docker", "rm", "-f", a.name).Run()
+		}
 		_ = a.cmd.Wait()
 	}
 	return nil
@@ -491,6 +506,9 @@ func lastBytes(text string, limit int) string {
 
 // stoppedWorkspaceBytes measures the /workspace of a session whose container does not run.
 func stoppedWorkspaceBytes(image, sessionID string) int64 {
+	if wsDir := tartExistingWorkspaceMountDir(sessionID); wsDir != "" {
+		return localDirBytes(wsDir)
+	}
 	out, err := exec.Command("docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--user", "0",
 		"--label", "lmx.compute.helper="+sessionID, "-v", "lmx-ws-"+sessionID+":/workspace:ro", "--entrypoint", "du", image, "-sk", "/workspace").Output()
 	if err != nil {
@@ -609,7 +627,12 @@ func restoreWorkspace(ctx context.Context, image, sessionID string, spec *comput
 		return fmt.Errorf("the volume takes at least %d GiB and the host has %d GiB free", spec.SizeBytes>>30, free>>30)
 	}
 	name := "lmx-restore-" + sessionID + "-" + randomHex16()[:8]
-	tarCmd := exec.Command("docker", volumeTarArgs(name, image, sessionID, "rw", []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"}, "-xzf", "-", "-C", "/workspace")...)
+	var tarCmd *exec.Cmd
+	if wsDir := tartExistingWorkspaceMountDir(sessionID); wsDir != "" {
+		tarCmd = exec.Command("tar", "-xzf", "-", "-C", wsDir)
+	} else {
+		tarCmd = exec.Command("docker", volumeTarArgs(name, image, sessionID, "rw", []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"}, "-xzf", "-", "-C", "/workspace")...)
+	}
 	var stderr bytes.Buffer
 	tarCmd.Stderr = &stderr
 	stdin, err := tarCmd.StdinPipe()

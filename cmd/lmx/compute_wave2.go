@@ -87,6 +87,9 @@ func pullDockerImageWithRegistryAuth(ctx context.Context, image string, creds *c
 }
 
 func commitAndPushContainerSnapshot(ctx context.Context, containerID, repo string, creds *computeRegistryCreds) (string, error) {
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return commitAndPushTartSnapshot(ctx, vmName, repo, creds)
+	}
 	if creds == nil {
 		return "", fmt.Errorf("snapshot push requires saved renter registry credentials (run `lmx compute registry add` first)")
 	}
@@ -155,6 +158,9 @@ func (b *boundedExecBuffer) Write(p []byte) (int, error) {
 
 // runContainerControlExec executes a bounded command inside `containerID` (`/workspace`) for HTTPS /exec & MCP.
 func runContainerControlExec(ctx context.Context, containerID string, req computetunnel.ExecRequest) computetunnel.ExecResponse {
+	if vmName, ok := isTartContainerID(containerID); ok {
+		return runTartControlExec(ctx, vmName, req)
+	}
 	if len(req.Command) == 0 {
 		return computetunnel.ExecResponse{ExitCode: 2, Error: "empty command"}
 	}
@@ -696,8 +702,10 @@ func handleComputeRun(args cliArgs) error {
 	}
 	if img := opt(args, "image"); img != "" {
 		launchBody["dockerImage"] = img
+	} else if tpl := opt(args, "template"); tpl != "" {
+		launchBody["templateId"] = tpl
 	} else {
-		launchBody["templateId"] = firstNonEmpty(opt(args, "template"), "pytorch-cuda")
+		launchBody["dockerImage"] = "ghcr.io/lottolottolotto/localmaxxing-compute:@auto"
 	}
 	if volID != "" {
 		launchBody["volumeId"] = volID

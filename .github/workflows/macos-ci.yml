@@ -153,7 +153,30 @@ jobs:
           with open(plist_file, "w") as f:
               f.write(svc["unit"])
           subprocess.run(["/usr/bin/plutil", "-lint", plist_file], check=True)
-          print("   plutil -lint PASSED on generated macOS LaunchAgent plist!")
+          print("   plutil -lint PASSED on generated macOS rent LaunchAgent plist!")
+
+          print("5b. Verify macOS Compute launchd plist (plutil -lint) & PF VM firewall anchor (/sbin/pfctl -nf)")
+          comp_svc = json.loads(run_lmx(
+              "compute", "install-service",
+              "--api-key", "bhk_0123456789abcdef0123456789abcdef01234567",
+              "--accelerator", "metal",
+              "--price", "2.50",
+              "--dry-run", "--json",
+          ))
+          assert comp_svc["serviceName"] == "com.localmaxxing.lmx-compute-host-metal", comp_svc
+          assert "bhk_" not in comp_svc["unit"], "API key leaked into compute launchd plist!"
+          comp_plist_file = os.path.join(tmp, "com.localmaxxing.lmx-compute-host-metal.plist")
+          with open(comp_plist_file, "w") as f:
+              f.write(comp_svc["unit"])
+          subprocess.run(["/usr/bin/plutil", "-lint", comp_plist_file], check=True)
+
+          pf_out = json.loads(run_lmx("compute", "setup-firewall", "--dry-run", "--json"))
+          assert pf_out["anchor"] == "com.apple/000.lmx_compute", pf_out
+          pf_file = os.path.join(tmp, "lmx-compute.pf.conf")
+          with open(pf_file, "w") as f:
+              f.write(pf_out["rules"])
+          subprocess.run(["/sbin/pfctl", "-nf", pf_file], check=True)
+          print("   plutil -lint & /sbin/pfctl -nf PASSED on macOS Compute service + PF firewall!")
 
           print("6. Verify Compute macOS hardware probe, APFS disk speed probe, and live HTTPS marketplace queries")
           v_res = subprocess.run(["./lmx", "compute", "verify", "--json"], text=True, capture_output=True, timeout=60)
@@ -162,6 +185,8 @@ jobs:
           if is_arm64:
               assert ver_comp["specs"]["AcceleratorType"] == "metal", ver_comp
               assert ver_comp["checks"]["hardwareReport"]["hwClass"] == "UNIFIED", ver_comp
+              assert ver_comp["checks"]["hardwareReport"]["unifiedMemoryGb"] > 0, ver_comp
+              assert len(ver_comp["checks"]["hardwareReport"]["chip"]) > 0, ver_comp
           else:
               assert ver_comp["specs"]["AcceleratorType"] == "cpu", ver_comp
               assert ver_comp["specs"]["RAMGb"] > 0, ver_comp

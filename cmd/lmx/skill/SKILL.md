@@ -184,6 +184,10 @@ lmx compute update <machineId> --price 0 --allow-renters follower_username
 lmx compute self-test <machineId>
 lmx compute maint schedule <machineId> --at +2h --duration-hours 2 --reason "Driver upgrade"
 lmx compute earnings --days 30 --csv earnings.csv
+
+# Apple Silicon macOS (M1-M5 Ultra) hosting (Tart Virtualization.framework Metal VMs + PF firewall + launchd caffeinate):
+sudo lmx compute setup-firewall
+sudo lmx compute install-service --accelerator metal --price 2.50
 ```
 
 Agents without a local shell can connect directly to the Hosted Streamable-HTTP MCP server at `https://www.localmaxxing.com/api/mcp` with `Authorization: Bearer $LMX_API_KEY` (see `https://www.localmaxxing.com/agent-setup.md`).

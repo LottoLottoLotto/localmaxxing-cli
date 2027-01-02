@@ -553,7 +553,12 @@ func writeManifestAsTar(ctx context.Context, spec *computeVolumeDeltaRestoreSpec
 
 func restoreWorkspaceDelta(ctx context.Context, image, sessionID string, spec *computeVolumeDeltaRestoreSpec, progress *transferProgress) error {
 	name := "lmx-restore-" + sessionID + "-" + randomHex16()[:8]
-	tarCmd := exec.Command("docker", volumeTarArgs(name, image, sessionID, "rw", []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"}, "-xf", "-", "-C", "/workspace")...)
+	var tarCmd *exec.Cmd
+	if wsDir := tartExistingWorkspaceMountDir(sessionID); wsDir != "" {
+		tarCmd = exec.Command("tar", "-xf", "-", "-C", wsDir)
+	} else {
+		tarCmd = exec.Command("docker", volumeTarArgs(name, image, sessionID, "rw", []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"}, "-xf", "-", "-C", "/workspace")...)
+	}
 	var stderr bytes.Buffer
 	tarCmd.Stderr = &stderr
 	stdin, err := tarCmd.StdinPipe()

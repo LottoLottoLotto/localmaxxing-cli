@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,8 +73,11 @@ func seedPirateFaceTorrent(t *testing.T, files map[string]string) (magnet, infoh
 // Pirate Face server returning listing for owner/model (404 when nil).
 func pirateFaceTestServers(t *testing.T, upstream map[string]string, listing map[string]any, hfDownloads map[string]int) (hf, pf *httptest.Server) {
 	t.Helper()
+	var dlMu sync.Mutex
 	hf = modelSnapshotTestServer(t, upstream, func(w http.ResponseWriter, _ *http.Request, name, data string) {
+		dlMu.Lock()
 		hfDownloads[name]++
+		dlMu.Unlock()
 		fmt.Fprint(w, data)
 	})
 	t.Cleanup(hf.Close)
