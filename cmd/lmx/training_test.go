@@ -519,7 +519,15 @@ func TestRunEvalRLExecuteUsesDirectArgvWithoutShellInjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"--manifest", resolvedManifest, "--output-dir", outputOverride, "--resume", "none"}
+	resolvedOutputOverride, err := filepath.EvalSymlinks(outputOverride)
+	if err != nil {
+		if parent, pErr := filepath.EvalSymlinks(filepath.Dir(outputOverride)); pErr == nil {
+			resolvedOutputOverride = filepath.Join(parent, filepath.Base(outputOverride))
+		} else {
+			resolvedOutputOverride = outputOverride
+		}
+	}
+	want := []string{"--manifest", resolvedManifest, "--output-dir", resolvedOutputOverride, "--resume", "none"}
 	for i := range want {
 		if argv[i+1] != want[i] {
 			t.Fatalf("argv[%d] = %q, want %q (full argv %#v)", i+1, argv[i+1], want[i], argv)
