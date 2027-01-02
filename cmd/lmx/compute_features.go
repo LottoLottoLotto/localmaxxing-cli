@@ -27,11 +27,11 @@ func findMkfsExt4() string {
 }
 
 func trustedLoopHelperImage() string {
+	// Must contain util-linux `losetup` supporting `-f --show` (do NOT include alpine/busybox losetup, which lacks `--show`).
 	trusted := []string{
 		"ubuntu:24.04",
 		"ubuntu:22.04",
 		"debian:bookworm-slim",
-		"alpine:3.20",
 		"ghcr.io/lottolottolotto/localmaxxing-compute:pytorch-2.14.1-r2",
 		"ghcr.io/lottolottolotto/localmaxxing-compute:tenstorrent-metal-r1",
 	}
@@ -40,8 +40,8 @@ func trustedLoopHelperImage() string {
 			return img
 		}
 	}
-	if exec.Command("docker", "pull", "-q", "alpine:3.20").Run() == nil {
-		return "alpine:3.20"
+	if exec.Command("docker", "pull", "-q", "debian:bookworm-slim").Run() == nil {
+		return "debian:bookworm-slim"
 	}
 	return ""
 }
