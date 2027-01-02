@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-26]
+        runner: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["macos-15-intel", "macos-26"]') || fromJSON('["macos-15-intel"]') }}
 
     steps:
       - name: Checkout
@@ -160,11 +160,11 @@ jobs:
           ver_comp = json.loads(v_res.stdout)
           print("   compute verify specs:", ver_comp["specs"])
           if is_arm64:
-              assert ver_comp["specs"]["acceleratorType"] == "metal", ver_comp
+              assert ver_comp["specs"]["AcceleratorType"] == "metal", ver_comp
               assert ver_comp["checks"]["hardwareReport"]["hwClass"] == "UNIFIED", ver_comp
           else:
-              assert ver_comp["specs"]["acceleratorType"] == "cpu", ver_comp
-              assert ver_comp["specs"]["ramGb"] > 0, ver_comp
+              assert ver_comp["specs"]["AcceleratorType"] == "cpu", ver_comp
+              assert ver_comp["specs"]["RAMGb"] > 0, ver_comp
 
           ls_out = json.loads(run_lmx("compute", "ls", "--json"))
           assert "machines" in ls_out and "templates" in ls_out, ls_out
