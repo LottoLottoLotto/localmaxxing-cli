@@ -73,6 +73,10 @@ var extraOptionNames = map[string]bool{
 	"secret": true, "secrets": true, "stdin": true,
 	"registry": true, "registry-host": true, "username": true, "token": true, "repo": true,
 	"queue": true, "dir": true, "via-api": true, "schedule": true,
+	"spot": true, "spot-price": true, "auto-price": true, "idle-cmd": true,
+	"min-gpus": true, "gpu-chunks": true, "available-until": true, "alert-webhook": true,
+	"at": true, "starts-at": true, "duration-hours": true, "duration": true, "reason": true,
+	"days": true, "csv": true, "bundle": true, "no-bundle": true, "verified": true,
 }
 
 func knownOptionName(name string) bool {

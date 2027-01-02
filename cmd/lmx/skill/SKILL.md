@@ -172,11 +172,17 @@ lmx compute registry add --host ghcr.io --username <user> --stdin
 # One-command remote script execution (delta-syncs --dir, runs command, tears down on exit):
 lmx compute run --gpu 3090 --dir . --secret HF_TOKEN -- python3 train.py
 
-# Interactive lifecycle, queue-when-busy, HTTPS exec, and live container rootfs snapshot:
-lmx compute launch <machineId> --image pytorch/pytorch:@auto --secret HF_TOKEN --queue 60 --idle-timeout 30 --wait
+# Interactive lifecycle, Spot tier, queue-when-busy, HTTPS exec, and live container rootfs snapshot:
+lmx compute launch <machineId> --image pytorch/pytorch:@auto --secret HF_TOKEN --spot --queue 60 --idle-timeout 30 --wait
 lmx compute exec <sessionId> --via-api -- nvidia-smi
 lmx compute snapshot <sessionId> --repo ghcr.io/<user>/my-env:v1 --wait
-lmx compute host --price 0.35 --schedule 22:00-08:00
+
+# Host Pro operations (Spot pricing, auto-pricing, idle background jobs, maintenance windows, self-test, CSV ledger):
+lmx compute market-stats --gpu 4090
+lmx compute host --auto-price --spot-price 0.18 --min-gpus 1 --gpu-chunks 1,2,4 --schedule 22:00-08:00 --idle-cmd "emx serve"
+lmx compute self-test <machineId>
+lmx compute maint schedule <machineId> --at +2h --duration-hours 2 --reason "Driver upgrade"
+lmx compute earnings --days 30 --csv earnings.csv
 ```
 
 Agents without a local shell can connect directly to the Hosted Streamable-HTTP MCP server at `https://www.localmaxxing.com/api/mcp` with `Authorization: Bearer $LMX_API_KEY` (see `https://www.localmaxxing.com/agent-setup.md`).

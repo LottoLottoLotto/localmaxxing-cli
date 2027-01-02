@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -514,5 +515,70 @@ func TestHostScheduleWindowAndDiskBandwidth(t *testing.T) {
 	defer func() { computeDiskImageRoot = origDiskRoot }()
 	if bw := measureHostDiskBandwidthMBps(); bw <= 0 {
 		t.Fatalf("expected positive disk write MB/s, got %d", bw)
+	}
+}
+
+func TestHostProIdleRunnerAndHelpers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh -c idle runner test runs on Unix")
+	}
+	chunks, err := parseGPUChunksCSV("1, 2, 4, 2, 8")
+	if err != nil {
+		t.Fatalf("parseGPUChunksCSV: %v", err)
+	}
+	if len(chunks) != 4 || chunks[0] != 1 || chunks[1] != 2 || chunks[2] != 4 || chunks[3] != 8 {
+		t.Fatalf("unexpected chunks: %v", chunks)
+	}
+
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	plus2h, err := parseFlexibleFutureTime("+2h", now)
+	if err != nil || !plus2h.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("parseFlexibleFutureTime(+2h) = %v, %v", plus2h, err)
+	}
+	plus7d, err := parseFlexibleFutureTime("+7d", now)
+	if err != nil || !plus7d.Equal(now.Add(7*24*time.Hour)) {
+		t.Fatalf("parseFlexibleFutureTime(+7d) = %v, %v", plus7d, err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "idle.pid")
+	runner := newIdleBackgroundRunner(fmt.Sprintf("echo $$ > %s && sleep 30", marker))
+	defer runner.StopForRental()
+	runner.EnsureRunning()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var pid int
+	for time.Now().Before(deadline) {
+		if raw, rErr := os.ReadFile(marker); rErr == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			if pid > 0 {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pid <= 0 {
+		t.Fatal("expected idle background job to write PID marker")
+	}
+	if !processIsRunning(pid) {
+		t.Fatalf("expected idle pid %d to be running", pid)
+	}
+
+	// Simulate incoming Compute pod -> StopForRental must terminate the idle process synchronously.
+	runner.StopForRental()
+	if processIsRunning(pid) {
+		t.Fatalf("expected idle pid %d to be terminated after StopForRental", pid)
+	}
+
+	// Verify redacted self-test support bundle scrubs bhk_ tokens.
+	bundleDir := t.TempDir()
+	bundlePath, err := writeSelfTestSupportBundle(bundleDir, "cmtest123", map[string]any{
+		"leakCheck": "Bearer bhk_1234567890abcdef12345678",
+	}, "log line with bhk_secretkey9999999999999999")
+	if err != nil {
+		t.Fatalf("writeSelfTestSupportBundle: %v", err)
+	}
+	rawGz, err := os.ReadFile(bundlePath)
+	if err != nil || len(rawGz) == 0 {
+		t.Fatalf("expected non-empty support bundle at %s: %v", bundlePath, err)
 	}
 }

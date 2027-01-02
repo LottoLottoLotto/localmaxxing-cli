@@ -80,11 +80,19 @@ func handleCompute(sub string, args cliArgs) error {
 		return handleComputeSnapshot(args)
 	case "run":
 		return handleComputeRun(args)
+	case "market-stats", "market", "gpu-metrics":
+		return handleComputeMarketStats(args)
+	case "maint", "maintenance":
+		return handleComputeMaint(args)
+	case "earnings", "revenue":
+		return handleComputeEarnings(args)
+	case "self-test", "selftest":
+		return handleComputeSelfTest(args)
 	}
 	return cliError{
 		"unknown_subcommand",
 		"Unknown compute subcommand: " + sub,
-		[]string{"Use lmx compute ls, launch, run, status, sessions, ssh, exec, scp, snapshot, logs, stop, volume, secret, registry, host, stats, update, drain, undrain, rm, install-service, uninstall-service, service-status, verify, or setup-firewall."},
+		[]string{"Use lmx compute ls, launch, run, status, sessions, ssh, exec, scp, snapshot, logs, stop, volume, secret, registry, host, stats, earnings, market-stats, maint, self-test, update, drain, undrain, rm, install-service, uninstall-service, service-status, verify, or setup-firewall."},
 		map[string]any{"subcommand": sub},
 	}
 }
@@ -518,6 +526,9 @@ func handleComputeLaunch(args cliArgs) error {
 			return cliError{"invalid_argument", fmt.Sprintf("invalid --queue %q (must be integer minutes 1-1440)", qOpt), nil, nil}
 		}
 		body["queueWaitMinutes"] = n
+	}
+	if hasFlag(args, "spot") {
+		body["spot"] = true
 	}
 	if secs := parseSecretNamesOpt(args); len(secs) > 0 {
 		body["secretNames"] = secs
@@ -1846,12 +1857,37 @@ func handleComputeUpdateMachine(args cliArgs) error {
 	if r := opt(args, "region"); r != "" {
 		patch["region"] = r
 	}
-	if p := opt(args, "price"); p != "" {
+	if p := firstNonEmpty(opt(args, "price"), opt(args, "price-per-hour")); p != "" {
 		v, pErr := strconv.ParseFloat(p, 64)
 		if pErr != nil || v < 0 {
 			return cliError{"invalid_argument", fmt.Sprintf("invalid --price %q", p), nil, nil}
 		}
 		patch["pricePerHourUsd"] = v
+	} else if hasFlag(args, "auto-price") {
+		mineRes, mErr := fetchJSON("GET", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, nil)
+		gpuModel, gpuCount := "", 1
+		if mErr == nil {
+			mRaw, _ := json.Marshal(mineRes)
+			var mOut struct {
+				Machine struct {
+					GPUModel string `json:"gpuModel"`
+					GPUCount int    `json:"gpuCount"`
+				} `json:"machine"`
+			}
+			_ = json.Unmarshal(mRaw, &mOut)
+			gpuModel = mOut.Machine.GPUModel
+			if mOut.Machine.GPUCount > 0 {
+				gpuCount = mOut.Machine.GPUCount
+			}
+		}
+		autoP, aErr := resolveAutoMarketHourlyPrice(apiURL(args), gpuModel, gpuCount)
+		if aErr != nil {
+			return aErr
+		}
+		patch["pricePerHourUsd"] = autoP
+	}
+	if err := applyHostProMachineFields(args, patch, true); err != nil {
+		return err
 	}
 	if mh := opt(args, "max-hours"); mh != "" {
 		n, mErr := strconv.Atoi(mh)
@@ -1889,7 +1925,7 @@ func handleComputeUpdateMachine(args cliArgs) error {
 		patch["draining"] = false
 	}
 	if len(patch) == 0 {
-		return cliError{"missing_argument", "Provide at least one field to update (--price, --blocks, --title, --max-hours, --region, --drain, --undrain, --whole-machine, --allow-partial-gpu).", nil, nil}
+		return cliError{"missing_argument", "Provide at least one field to update (--price, --auto-price, --spot-price, --min-gpus, --gpu-chunks, --available-until, --alert-webhook, --blocks, --title, --max-hours, --region, --drain, --undrain, --whole-machine, --allow-partial-gpu).", nil, nil}
 	}
 	parsed, err := fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(mid), key, patch)
 	if err != nil {
@@ -3146,9 +3182,17 @@ func handleComputeHost(args cliArgs) error {
 	}
 	title := firstNonEmpty(opt(args, "title"), fmt.Sprintf("%dx %s (%d GB)", specs.GPUCount, specs.GPUModel, specs.VRAMGb))
 	price := 0.25
+	explicitPrice := false
 	if p := firstNonEmpty(opt(args, "price"), opt(args, "price-per-hour")); p != "" {
 		if v, err := strconv.ParseFloat(p, 64); err == nil && v >= 0 {
 			price = v
+			explicitPrice = true
+		}
+	} else if hasFlag(args, "auto-price") {
+		if autoP, aErr := resolveAutoMarketHourlyPrice(apiURL(args), specs.GPUModel, specs.GPUCount); aErr == nil && autoP > 0 {
+			price = autoP
+			explicitPrice = true
+			fmt.Printf("[auto-price] set hourly rate to live market median: $%.2f/hr (%dx %s)\n", price, specs.GPUCount, specs.GPUModel)
 		}
 	}
 	gpus := firstNonEmpty(opt(args, "gpus"), "all")
@@ -3223,6 +3267,12 @@ func handleComputeHost(args cliArgs) error {
 		if hasFlag(args, "whole-machine") {
 			payload["allowPartialGpu"] = false
 		}
+		if hasFlag(args, "drain") {
+			payload["draining"] = true
+		}
+		if err := applyHostProMachineFields(args, payload, false); err != nil {
+			return err
+		}
 		created, err := fetchJSON("POST", apiURL(args)+"/api/compute/machines", key, payload)
 		if err != nil {
 			return err
@@ -3239,11 +3289,32 @@ func handleComputeHost(args cliArgs) error {
 		}
 		machineID = out.Machine.ID
 		saveComputeMachineID(apiURL(args), specs.AcceleratorType, machineID)
+		if hasFlag(args, "drain") {
+			_, _ = fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(machineID), key, map[string]any{"draining": true})
+		}
 		fmt.Printf("Registered compute machine %s (%s · $%.2f/hr)\n", machineID, title, price)
 	} else {
 		saveComputeMachineID(apiURL(args), specs.AcceleratorType, machineID)
+		resumePatch := map[string]any{}
+		if explicitPrice {
+			resumePatch["pricePerHourUsd"] = price
+		}
+		if hasFlag(args, "drain") {
+			resumePatch["draining"] = true
+		} else if hasFlag(args, "undrain") {
+			resumePatch["draining"] = false
+		}
+		if err := applyHostProMachineFields(args, resumePatch, true); err != nil {
+			return err
+		}
+		if len(resumePatch) > 0 {
+			_, _ = fetchJSON("PATCH", apiURL(args)+"/api/compute/machines/"+url.PathEscape(machineID), key, resumePatch)
+		}
 		fmt.Printf("Resuming compute machine %s (pass --new to register a separate listing)\n", machineID)
 	}
+
+	idleJob := newIdleBackgroundRunner(opt(args, "idle-cmd"))
+	defer idleJob.StopForRental()
 
 	// Clean up any orphaned managed compute pods for this machine left behind by an unclean daemon crash.
 	unsaved := cleanupOrphanedComputeContainers(machineID)
@@ -3796,6 +3867,7 @@ func handleComputeHost(args cliArgs) error {
 					regCreds := parseRegistryCreds(action["registryAuth"])
 					saveVolumeID := computeStringField(asObject(action["saveVolume"]), "volumeId")
 					slot := allocSlot()
+					idleJob.StopForRental()
 					fmt.Printf("[start] provisioning session %s (%s · %d/%d GPUs %v · %dc/%dG RAM/%dG shm)...\n", sid, img, reqGpus, totalGpus, gpuIndices, podCores, podRAM, podShm)
 					startCtx, cancelStart := context.WithCancel(context.Background())
 					var restoring *transferProgress
@@ -4051,6 +4123,10 @@ func handleComputeHost(args cliArgs) error {
 			fmt.Println("[drain] machine is drained with 0 active sessions; shutting down host cleanly.")
 			_, _ = sendHeartbeat(map[string]any{"status": "OFFLINE"})
 			return nil
+		}
+
+		if !shuttingDown && !saveOnly && len(activePods) == 0 && len(starting) == 0 {
+			idleJob.EnsureRunning()
 		}
 
 		pollInterval := 3 * time.Second

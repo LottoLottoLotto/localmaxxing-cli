@@ -700,6 +700,9 @@ func handleComputeRun(args cliArgs) error {
 			launchBody["queueWaitMinutes"] = n
 		}
 	}
+	if hasFlag(args, "spot") {
+		launchBody["spot"] = true
+	}
 	if secs := parseSecretNamesOpt(args); len(secs) > 0 {
 		launchBody["secretNames"] = secs
 	}
